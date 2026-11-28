@@ -1112,6 +1112,13 @@ class _HomeScreenState extends State<HomeScreen> {
     loadConversations();
   }
 
+  void openDevicesTab() {
+    if (!mounted) return;
+    setState(() {
+      selectedTab = 1;
+    });
+  }
+
   @override
   void dispose() {
     eventSubscription?.cancel();
@@ -1124,13 +1131,29 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('MultiHop Messenger'),
+        titleSpacing: 20,
+        title: Text(
+          selectedTab == 0
+              ? selectedPeerId == null
+                    ? 'Chats'
+                    : 'Conversation'
+              : selectedTab == 1
+              ? 'Devices'
+              : 'Logs',
+        ),
         actions: [
           if (selectedTab == 0 && selectedPeerId == null)
-            IconButton(
-              icon: const Icon(Icons.add_comment_outlined),
-              tooltip: 'New Chat',
-              onPressed: showNewChatDialog,
+            Padding(
+              padding: const EdgeInsets.only(right: 16),
+              child: IconButton.filledTonal(
+                icon: const Icon(Icons.add),
+                tooltip: 'New chat',
+                onPressed: showNewChatDialog,
+                style: IconButton.styleFrom(
+                  foregroundColor: Colors.white,
+                  backgroundColor: meshPurple,
+                ),
+              ),
             ),
         ],
       ),
