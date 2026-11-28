@@ -29,7 +29,7 @@ extension _DevicesTabBuilder on _HomeScreenState {
                           : Icons.bluetooth_connected,
                       color: connectedAddresses.isEmpty
                           ? meshTextMuted
-                          : meshPurple,
+                          : meshBlue,
                       size: 19,
                     ),
                     const SizedBox(width: 8),
@@ -86,7 +86,7 @@ extension _DevicesTabBuilder on _HomeScreenState {
                       child: FilledButton(
                         onPressed: () => callKotlin('startServer'),
                         style: FilledButton.styleFrom(
-                          backgroundColor: meshPurple,
+                          backgroundColor: meshBlue,
                           foregroundColor: Colors.white,
                         ),
                         child: const Text('Start server'),
@@ -122,7 +122,7 @@ extension _DevicesTabBuilder on _HomeScreenState {
                       child: FilledButton.icon(
                         onPressed: isScanning ? null : scanNearbyDevices,
                         style: FilledButton.styleFrom(
-                          backgroundColor: meshPurple,
+                          backgroundColor: meshBlue,
                           foregroundColor: Colors.white,
                         ),
                         icon: Icon(
@@ -136,7 +136,7 @@ extension _DevicesTabBuilder on _HomeScreenState {
                       tooltip: 'Make device discoverable',
                       onPressed: () => callKotlin('requestDiscoverable'),
                       icon: const Icon(Icons.visibility_outlined),
-                      color: meshPurple,
+                      color: meshBlue,
                     ),
                   ],
                 ),
@@ -159,7 +159,7 @@ extension _DevicesTabBuilder on _HomeScreenState {
                         tooltip: 'Connect',
                         onPressed: () => connectToDevice(device.address),
                         icon: const Icon(Icons.link),
-                        color: meshPurple,
+                        color: meshBlue,
                       ),
                     ),
                 ],
@@ -205,7 +205,7 @@ extension _DevicesTabBuilder on _HomeScreenState {
                         tooltip: 'Connect',
                         onPressed: () => connectToDevice(device.address),
                         icon: const Icon(Icons.link),
-                        color: meshPurple,
+                        color: meshBlue,
                       ),
                     ),
                 ],
@@ -299,7 +299,7 @@ extension _DevicesTabBuilder on _HomeScreenState {
   }) {
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 2),
-      leading: Icon(icon, color: meshPurple),
+      leading: Icon(icon, color: meshBlue),
       title: Text(title, style: const TextStyle(fontWeight: FontWeight.w500)),
       subtitle: Text(
         subtitle,

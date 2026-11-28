@@ -203,9 +203,9 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
     switch (type) {
       case 'CONNECT':
       case 'ACK':
-        return meshPurple;
+        return meshBlue;
       case 'SEND':
-        return meshPurple;
+        return meshBlue;
       case 'RECEIVE':
         return const Color(0xFF3478A8);
       case 'FORWARD':
@@ -267,13 +267,13 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
                       vertical: 6,
                     ),
                     decoration: BoxDecoration(
-                      color: meshPurpleSoft,
+                      color: meshBlueSoft,
                       borderRadius: BorderRadius.circular(8),
                     ),
                     child: Text(
                       '$totalCount events',
                       style: const TextStyle(
-                        color: meshPurple,
+                        color: meshBlue,
                         fontSize: 11,
                         fontWeight: FontWeight.w600,
                       ),
@@ -311,13 +311,13 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
                     tooltip: 'Refresh',
                     onPressed: isLoading ? null : loadLogs,
                     icon: const Icon(Icons.refresh),
-                    color: meshPurple,
+                    color: meshBlue,
                   ),
                   IconButton(
                     tooltip: 'Export CSV',
                     onPressed: isLoading ? null : exportLogs,
                     icon: const Icon(Icons.file_download_outlined),
-                    color: meshPurple,
+                    color: meshBlue,
                   ),
                   IconButton(
                     tooltip: 'Clear logs',
@@ -391,7 +391,7 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
                                   'HOP\n${log.hopCount}',
                                   textAlign: TextAlign.center,
                                   style: const TextStyle(
-                                    color: meshPurple,
+                                    color: meshBlue,
                                     fontSize: 10,
                                     fontWeight: FontWeight.w800,
                                   ),

@@ -1151,7 +1151,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 onPressed: showNewChatDialog,
                 style: IconButton.styleFrom(
                   foregroundColor: Colors.white,
-                  backgroundColor: meshPurple,
+                  backgroundColor: meshBlue,
                 ),
               ),
             ),

@@ -13,7 +13,7 @@ extension _ConversationTabBuilder on _HomeScreenState {
         ? 'Route available'
         : 'Offline';
     final statusColor = directConnection || routeAvailable
-        ? meshPurple
+        ? meshBlue
         : meshTextMuted;
 
     if (loadingMessages) {
@@ -39,8 +39,8 @@ extension _ConversationTabBuilder on _HomeScreenState {
                 tooltip: 'Back to chats',
               ),
               CircleAvatar(
-                backgroundColor: meshPurpleSoft,
-                foregroundColor: meshPurple,
+                backgroundColor: meshBlueSoft,
+                foregroundColor: meshBlue,
                 child: Text(peerId.substring(0, 1).toUpperCase()),
               ),
               const SizedBox(width: 12),
@@ -93,7 +93,7 @@ extension _ConversationTabBuilder on _HomeScreenState {
                         margin: const EdgeInsets.only(bottom: 8),
                         padding: const EdgeInsets.fromLTRB(13, 10, 13, 7),
                         decoration: BoxDecoration(
-                          color: isMine ? meshPurple : meshSurface,
+                          color: isMine ? meshBlue : meshSurface,
                           borderRadius: BorderRadius.circular(16),
                           border: isMine
                               ? null
@@ -117,7 +117,7 @@ extension _ConversationTabBuilder on _HomeScreenState {
                               time,
                               style: TextStyle(
                                 color: isMine
-                                    ? const Color(0xFFE9DDF6)
+                                    ? meshBlueSoft
                                     : meshTextMuted,
                                 fontSize: 10,
                               ),
@@ -168,7 +168,7 @@ extension _ConversationTabBuilder on _HomeScreenState {
                       ? null
                       : sendConversationMessage,
                   style: IconButton.styleFrom(
-                    backgroundColor: meshPurple,
+                    backgroundColor: meshBlue,
                     foregroundColor: Colors.white,
                     disabledBackgroundColor: meshSurfaceRaised,
                     disabledForegroundColor: meshTextMuted,

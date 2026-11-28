@@ -35,12 +35,12 @@ class MultiHopApp extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme =
         ColorScheme.fromSeed(
-          seedColor: meshPurple,
+          seedColor: meshBlue,
           brightness: Brightness.light,
         ).copyWith(
-          primary: meshPurple,
+          primary: meshBlue,
           onPrimary: Colors.white,
-          secondary: meshPurpleSoft,
+          secondary: meshBlueSoft,
           surface: meshSurface,
           onSurface: meshText,
           surfaceContainerHighest: meshSurfaceRaised,
@@ -98,12 +98,12 @@ class MultiHopApp extends StatelessWidget {
           ),
           focusedBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(12),
-            borderSide: const BorderSide(color: meshPurple, width: 1.4),
+            borderSide: const BorderSide(color: meshBlue, width: 1.4),
           ),
         ),
         navigationBarTheme: NavigationBarThemeData(
           backgroundColor: meshSurface,
-          indicatorColor: meshPurpleSoft,
+          indicatorColor: meshBlueSoft,
           height: 68,
           labelTextStyle: WidgetStateProperty.resolveWith((states) {
             return TextStyle(
@@ -112,14 +112,14 @@ class MultiHopApp extends StatelessWidget {
                   ? FontWeight.w700
                   : FontWeight.w500,
               color: states.contains(WidgetState.selected)
-                  ? meshPurple
+                  ? meshBlue
                   : meshTextMuted,
             );
           }),
           iconTheme: WidgetStateProperty.resolveWith((states) {
             return IconThemeData(
               color: states.contains(WidgetState.selected)
-                  ? meshPurple
+                  ? meshBlue
                   : meshTextMuted,
             );
           }),

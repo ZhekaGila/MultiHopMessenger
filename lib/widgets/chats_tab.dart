@@ -29,7 +29,7 @@ extension _ChatsTabBuilder on _HomeScreenState {
                 icon: const Icon(Icons.bluetooth),
                 label: const Text('Open devices'),
                 style: FilledButton.styleFrom(
-                  backgroundColor: meshPurple,
+                  backgroundColor: meshBlue,
                   foregroundColor: Colors.white,
                 ),
               ),
@@ -54,7 +54,7 @@ extension _ChatsTabBuilder on _HomeScreenState {
             ? 'Route available'
             : 'Offline';
         final reachabilityColor = directConnection || routeAvailable
-            ? meshPurple
+            ? meshBlue
             : meshTextMuted;
 
         return FutureBuilder<Message?>(
@@ -83,8 +83,8 @@ extension _ChatsTabBuilder on _HomeScreenState {
                 ),
                 onTap: () => openConversation(peerId),
                 leading: CircleAvatar(
-                  backgroundColor: meshPurpleSoft,
-                  foregroundColor: meshPurple,
+                  backgroundColor: meshBlueSoft,
+                  foregroundColor: meshBlue,
                   child: Text(peerId.substring(0, 1).toUpperCase()),
                 ),
                 title: Text(
@@ -126,7 +126,7 @@ extension _ChatsTabBuilder on _HomeScreenState {
                         padding: const EdgeInsets.symmetric(horizontal: 6),
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
-                          color: meshPurple,
+                          color: meshBlue,
                           borderRadius: BorderRadius.circular(11),
                         ),
                         child: Text(
