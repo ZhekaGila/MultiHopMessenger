@@ -3,10 +3,18 @@ part of '../main.dart';
 extension _ConversationTabBuilder on _HomeScreenState {
   Widget buildConversationTab() {
     final peerId = selectedPeerId;
+    if (peerId == null) return buildChatsTab();
 
-    if (peerId == null) {
-      return buildChatsTab();
-    }
+    final directConnection = findAddressByDeviceId(peerId) != null;
+    final routeAvailable = findNextHopAddress(peerId) != null;
+    final statusLabel = directConnection
+        ? 'Connected'
+        : routeAvailable
+        ? 'Route available'
+        : 'Offline';
+    final statusColor = directConnection || routeAvailable
+        ? meshBlue
+        : meshTextMuted;
 
     if (loadingMessages) {
       return const Center(child: CircularProgressIndicator());
@@ -14,61 +22,104 @@ extension _ConversationTabBuilder on _HomeScreenState {
 
     return Column(
       children: [
-        ListTile(
-          leading: IconButton(
-            icon: const Icon(Icons.arrow_back),
-            onPressed: closeConversation,
+        Container(
+          margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+          padding: const EdgeInsets.fromLTRB(4, 6, 12, 6),
+          decoration: BoxDecoration(
+            color: meshSurface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFE9E5ED)),
           ),
-          title: Text('Device ${peerId.substring(0, 8)}'),
-          subtitle: Text(
-            connectedAddresses.any(
-                  (address) => peerIdsByAddress[address] == peerId,
-                )
-                ? 'Connected'
-                : 'Offline',
+          child: Row(
+            children: [
+              IconButton(
+                onPressed: closeConversation,
+                icon: const Icon(Icons.arrow_back),
+                color: meshTextMuted,
+                tooltip: 'Back to chats',
+              ),
+              CircleAvatar(
+                backgroundColor: meshBlueSoft,
+                foregroundColor: meshBlue,
+                child: Text(peerId.substring(0, 1).toUpperCase()),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Device ${peerId.substring(0, 8)}',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      statusLabel,
+                      style: TextStyle(color: statusColor, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
-
-        const Divider(height: 1),
-
         Expanded(
           child: conversationMessages.isEmpty
-              ? const Center(child: Text('No messages yet'))
+              ? const Center(
+                  child: Text(
+                    'No messages yet',
+                    style: TextStyle(color: meshTextMuted),
+                  ),
+                )
               : ListView.builder(
-                  padding: const EdgeInsets.all(12),
+                  controller: scrollController,
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
                   itemCount: conversationMessages.length,
                   itemBuilder: (context, index) {
                     final message = conversationMessages[index];
-
                     final isMine = message.senderId == localDeviceId;
+                    final timestamp = message.createdAt.toLocal();
+                    final time =
+                        '${timestamp.hour.toString().padLeft(2, '0')}:${timestamp.minute.toString().padLeft(2, '0')}';
 
                     return Align(
                       alignment: isMine
                           ? Alignment.centerRight
                           : Alignment.centerLeft,
                       child: Container(
-                        constraints: const BoxConstraints(maxWidth: 280),
-                        margin: const EdgeInsets.symmetric(vertical: 4),
-                        padding: const EdgeInsets.all(12),
+                        constraints: BoxConstraints(
+                          maxWidth: MediaQuery.sizeOf(context).width * 0.78,
+                        ),
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.fromLTRB(13, 10, 13, 7),
                         decoration: BoxDecoration(
-                          color: isMine
-                              ? Colors.blue.shade100
-                              : Colors.grey.shade200,
-                          borderRadius: BorderRadius.circular(12),
+                          color: isMine ? meshBlue : meshSurface,
+                          borderRadius: BorderRadius.circular(16),
+                          border: isMine
+                              ? null
+                              : Border.all(color: const Color(0xFFE9E5ED)),
                         ),
                         child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                          crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            Text(message.text),
-
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                message.text,
+                                style: TextStyle(
+                                  color: isMine ? Colors.white : meshText,
+                                  height: 1.35,
+                                ),
+                              ),
+                            ),
                             const SizedBox(height: 4),
-
                             Text(
-                              '${message.createdAt.toLocal().hour.toString().padLeft(2, '0')}:'
-                              '${message.createdAt.toLocal().minute.toString().padLeft(2, '0')}',
-                              style: const TextStyle(
-                                fontSize: 11,
-                                color: Colors.black54,
+                              time,
+                              style: TextStyle(
+                                color: isMine
+                                    ? meshBlueSoft
+                                    : meshTextMuted,
+                                fontSize: 10,
                               ),
                             ),
                           ],
@@ -78,31 +129,60 @@ extension _ConversationTabBuilder on _HomeScreenState {
                   },
                 ),
         ),
-
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: messageController,
-                  enabled: !sending && findNextHopAddress(peerId) != null,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (_) => sendConversationMessage(),
-                  decoration: const InputDecoration(
-                    hintText: 'Type a message...',
-                    border: OutlineInputBorder(),
+        SafeArea(
+          top: false,
+          child: Container(
+            margin: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+            padding: const EdgeInsets.fromLTRB(12, 3, 4, 3),
+            decoration: BoxDecoration(
+              color: meshSurface,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0xFFE5E0E9)),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: messageController,
+                    enabled: !sending && routeAvailable,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => sendConversationMessage(),
+                    decoration: InputDecoration(
+                      hintText: routeAvailable
+                          ? 'Message'
+                          : 'Waiting for connection',
+                      filled: false,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      disabledBorder: InputBorder.none,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 10,
+                      ),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              IconButton.filled(
-                onPressed: sending || findNextHopAddress(peerId) == null
-                    ? null
-                    : sendConversationMessage,
-                icon: const Icon(Icons.send),
-              ),
-            ],
+                IconButton.filled(
+                  onPressed: sending || !routeAvailable
+                      ? null
+                      : sendConversationMessage,
+                  style: IconButton.styleFrom(
+                    backgroundColor: meshBlue,
+                    foregroundColor: Colors.white,
+                    disabledBackgroundColor: meshSurfaceRaised,
+                    disabledForegroundColor: meshTextMuted,
+                  ),
+                  icon: sending
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.send),
+                ),
+              ],
+            ),
           ),
         ),
       ],

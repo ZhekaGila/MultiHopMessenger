@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 
 import '../database/database_helper.dart';
 import '../models/network_log.dart';
+import '../theme/mesh_theme.dart';
 
 class NetworkLogsScreen extends StatefulWidget {
   const NetworkLogsScreen({super.key});
@@ -202,18 +203,18 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
     switch (type) {
       case 'CONNECT':
       case 'ACK':
-        return Colors.green;
+        return meshBlue;
       case 'SEND':
-        return Colors.blue;
+        return meshBlue;
       case 'RECEIVE':
-        return Colors.teal;
+        return const Color(0xFF3478A8);
       case 'FORWARD':
-        return Colors.orange;
+        return const Color(0xFF8A5D00);
       case 'SEND_FAILED':
       case 'DISCONNECT':
-        return Colors.red;
+        return const Color(0xFFB3261E);
       default:
-        return Colors.grey;
+        return meshTextMuted;
     }
   }
 
@@ -247,15 +248,45 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.fromLTRB(18, 16, 18, 12),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                'Network Logs ($totalCount)',
-                style: Theme.of(context).textTheme.titleLarge,
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Network activity',
+                      style: Theme.of(context).textTheme.titleLarge
+                          ?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: meshBlueSoft,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      '$totalCount events',
+                      style: const TextStyle(
+                        color: meshBlue,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 5),
+              const Text(
+                'Saved connection and message events.',
+                style: TextStyle(color: meshTextMuted, fontSize: 12),
+              ),
+              const SizedBox(height: 16),
               Row(
                 children: [
                   Expanded(
@@ -264,7 +295,6 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
                       isExpanded: true,
                       decoration: const InputDecoration(
                         labelText: 'Event filter',
-                        border: OutlineInputBorder(),
                         isDense: true,
                       ),
                       items: filters.map((type) {
@@ -281,16 +311,19 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
                     tooltip: 'Refresh',
                     onPressed: isLoading ? null : loadLogs,
                     icon: const Icon(Icons.refresh),
+                    color: meshBlue,
                   ),
                   IconButton(
                     tooltip: 'Export CSV',
                     onPressed: isLoading ? null : exportLogs,
                     icon: const Icon(Icons.file_download_outlined),
+                    color: meshBlue,
                   ),
                   IconButton(
                     tooltip: 'Clear logs',
                     onPressed: isLoading ? null : clearLogs,
                     icon: const Icon(Icons.delete_outline),
+                    color: const Color(0xFFB3261E),
                   ),
                 ],
               ),
@@ -303,9 +336,14 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
             onRefresh: loadLogs,
             child: logs.isEmpty
                 ? ListView(
-                    children: const [
-                      SizedBox(height: 100),
-                      Center(child: Text('No network logs yet')),
+                    children: [
+                      const SizedBox(height: 80),
+                      const Center(
+                        child: Text(
+                          'No events yet',
+                          style: TextStyle(color: meshTextMuted),
+                        ),
+                      ),
                     ],
                   )
                 : ListView.builder(
@@ -313,23 +351,53 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
                     itemBuilder: (context, index) {
                       final log = logs[index];
 
-                      return ListTile(
-                        leading: Icon(
-                          eventIcon(log.eventType),
-                          color: eventColor(log.eventType),
+                      final color = eventColor(log.eventType);
+
+                      return Card(
+                        margin: const EdgeInsets.fromLTRB(14, 4, 14, 5),
+                        clipBehavior: Clip.antiAlias,
+                        child: ListTile(
+                          leading: Container(
+                            width: 40,
+                            height: 40,
+                            decoration: BoxDecoration(
+                              color: color.withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Icon(eventIcon(log.eventType), color: color),
+                          ),
+                          title: Text(
+                            log.eventType,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.3,
+                            ),
+                          ),
+                          subtitle: Text(
+                            '${log.timestamp.toLocal()}\n'
+                            '${log.details ?? ""}',
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: meshTextMuted,
+                              fontSize: 11,
+                            ),
+                          ),
+                          isThreeLine: true,
+                          trailing: log.hopCount == null
+                              ? null
+                              : Text(
+                                  'HOP\n${log.hopCount}',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: meshBlue,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                          onTap: () => showLogDetails(log),
                         ),
-                        title: Text(log.eventType),
-                        subtitle: Text(
-                          '${log.timestamp.toLocal()}\n'
-                          '${log.details ?? ""}',
-                          maxLines: 3,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        isThreeLine: true,
-                        trailing: log.hopCount == null
-                            ? null
-                            : Text('Hop ${log.hopCount}'),
-                        onTap: () => showLogDetails(log),
                       );
                     },
                   ),

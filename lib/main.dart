@@ -12,6 +12,7 @@ import 'services/routing_service.dart';
 import 'services/message_service.dart';
 import 'services/network_logger.dart';
 import 'services/encryption_service.dart';
+import 'theme/mesh_theme.dart';
 
 import 'dart:convert';
 
@@ -32,12 +33,105 @@ class MultiHopApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colorScheme =
+        ColorScheme.fromSeed(
+          seedColor: meshBlue,
+          brightness: Brightness.light,
+        ).copyWith(
+          primary: meshBlue,
+          onPrimary: Colors.white,
+          secondary: meshBlueSoft,
+          surface: meshSurface,
+          onSurface: meshText,
+          surfaceContainerHighest: meshSurfaceRaised,
+          error: const Color(0xFFB3261E),
+        );
+
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       title: 'MultiHop Messenger',
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue),
+        colorScheme: colorScheme,
         useMaterial3: true,
+        scaffoldBackgroundColor: meshBackground,
+        appBarTheme: const AppBarTheme(
+          backgroundColor: meshBackground,
+          foregroundColor: meshText,
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          titleTextStyle: TextStyle(
+            color: meshText,
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
+            letterSpacing: 0,
+          ),
+        ),
+        cardTheme: CardThemeData(
+          color: meshSurface,
+          surfaceTintColor: Colors.transparent,
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: const BorderSide(color: Color(0xFFE9E5ED)),
+          ),
+        ),
+        dividerTheme: const DividerThemeData(
+          color: Color(0xFFE9E5ED),
+          thickness: 1,
+          space: 1,
+        ),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: meshSurfaceRaised,
+          hintStyle: const TextStyle(color: meshTextMuted),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 18,
+            vertical: 15,
+          ),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide.none,
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: const BorderSide(color: Color(0xFFE5E0E9)),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: const BorderSide(color: meshBlue, width: 1.4),
+          ),
+        ),
+        navigationBarTheme: NavigationBarThemeData(
+          backgroundColor: meshSurface,
+          indicatorColor: meshBlueSoft,
+          height: 68,
+          labelTextStyle: WidgetStateProperty.resolveWith((states) {
+            return TextStyle(
+              fontSize: 11,
+              fontWeight: states.contains(WidgetState.selected)
+                  ? FontWeight.w700
+                  : FontWeight.w500,
+              color: states.contains(WidgetState.selected)
+                  ? meshBlue
+                  : meshTextMuted,
+            );
+          }),
+          iconTheme: WidgetStateProperty.resolveWith((states) {
+            return IconThemeData(
+              color: states.contains(WidgetState.selected)
+                  ? meshBlue
+                  : meshTextMuted,
+            );
+          }),
+        ),
+        snackBarTheme: SnackBarThemeData(
+          backgroundColor: const Color(0xFF30283A),
+          contentTextStyle: const TextStyle(color: Colors.white),
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+        ),
       ),
       home: const HomeScreen(),
     );
