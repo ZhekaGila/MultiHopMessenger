@@ -43,7 +43,7 @@ class DatabaseHelper {
 
     _database = await openDatabase(
       path,
-      version: 2,
+      version: 4,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE messages (
@@ -51,6 +51,8 @@ class DatabaseHelper {
             sender_id TEXT NOT NULL,
             receiver_id TEXT NOT NULL,
             text TEXT NOT NULL,
+            encrypted_payload TEXT,
+            is_read INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             status TEXT NOT NULL,
             hop_count INTEGER NOT NULL DEFAULT 0
@@ -73,6 +75,19 @@ class DatabaseHelper {
         if (oldVersion < 2) {
           await _createNetworkLogsTable(db);
         }
+
+        if (oldVersion < 3) {
+          await db.execute('''
+            ALTER TABLE messages
+            ADD COLUMN encrypted_payload TEXT
+          ''');
+        }
+        if (oldVersion < 4) {
+          await db.execute('''
+            ALTER TABLE messages
+            ADD COLUMN is_read INTEGER NOT NULL DEFAULT 1
+          ''');
+        }
       },
     );
 
@@ -94,6 +109,46 @@ class DatabaseHelper {
     final db = await database;
     final rows = await db.query('messages', orderBy: 'created_at ASC');
     return rows.map(Message.fromMap).toList();
+  }
+
+  Future<Map<String, int>> getUnreadCounts(String localDeviceId) async {
+    final db = await database;
+
+    final rows = await db.rawQuery(
+      '''
+      SELECT
+        sender_id,
+        COUNT(*) AS unread_count
+      FROM messages
+      WHERE receiver_id = ?
+        AND is_read = 0
+      GROUP BY sender_id
+      ''',
+      [localDeviceId],
+    );
+
+    return {
+      for (final row in rows)
+        row['sender_id'] as String: row['unread_count'] as int,
+    };
+  }
+
+  Future<void> markConversationAsRead(
+    String localDeviceId,
+    String peerId,
+  ) async {
+    final db = await database;
+
+    await db.update(
+      'messages',
+      {'is_read': 1},
+      where: '''
+        sender_id = ?
+        AND receiver_id = ?
+        AND is_read = 0
+      ''',
+      whereArgs: [peerId, localDeviceId],
+    );
   }
 
   Future<void> updateMessageStatus(String messageId, String status) async {
@@ -155,13 +210,16 @@ class DatabaseHelper {
 
     final rows = await db.rawQuery(
       '''
-      SELECT DISTINCT
+      SELECT
         CASE
           WHEN sender_id = ? THEN receiver_id
           ELSE sender_id
-        END AS peer_id
+        END AS peer_id,
+        MAX(created_at) AS last_message_at
       FROM messages
       WHERE sender_id = ? OR receiver_id = ?
+      GROUP BY peer_id
+      ORDER BY last_message_at DESC
       ''',
       [localDeviceId, localDeviceId, localDeviceId],
     );
