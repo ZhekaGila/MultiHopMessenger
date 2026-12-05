@@ -2,7 +2,7 @@ part of '../main.dart';
 
 extension _ChatsTabBuilder on _HomeScreenState {
   Widget buildChatsTab() {
-    if (loadingConversations) {
+    if (loadingConversations && conversationPeerIds.isEmpty) {
       return const Center(child: CircularProgressIndicator());
     }
 
@@ -57,99 +57,91 @@ extension _ChatsTabBuilder on _HomeScreenState {
             ? meshBlue
             : meshTextMuted;
 
-        return FutureBuilder<Message?>(
-          future: DatabaseHelper.instance.getLastConversationMessage(
-            localDeviceId,
-            peerId,
-          ),
-          builder: (context, snapshot) {
-            final lastMessage = snapshot.data;
-            final latestMessage = lastMessage == null
-                ? 'No messages yet'
-                : lastMessage.senderId == localDeviceId
-                ? 'You: ${lastMessage.text}'
-                : lastMessage.text;
-            final time = lastMessage == null
-                ? ''
-                : _formatChatTime(lastMessage.createdAt);
+        final lastMessage = lastMessagesByPeer[peerId];
+        final latestMessage = lastMessage == null
+            ? 'No messages yet'
+            : lastMessage.senderId == localDeviceId
+            ? 'You: ${lastMessage.text}'
+            : lastMessage.text;
+        final time = lastMessage == null
+            ? ''
+            : _formatChatTime(lastMessage.createdAt);
 
-            return Card(
-              margin: EdgeInsets.zero,
-              clipBehavior: Clip.antiAlias,
-              child: ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 5,
-                ),
-                onTap: () => openConversation(peerId),
-                leading: CircleAvatar(
-                  backgroundColor: meshBlueSoft,
-                  foregroundColor: meshBlue,
-                  child: Text(peerId.substring(0, 1).toUpperCase()),
-                ),
-                title: Text(
-                  'Device ${peerId.substring(0, 8)}',
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                subtitle: Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        latestMessage,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: unreadCount > 0 ? meshText : meshTextMuted,
-                          fontWeight: unreadCount > 0
-                              ? FontWeight.w600
-                              : FontWeight.normal,
-                        ),
-                      ),
-                      const SizedBox(height: 5),
-                      Text(
-                        reachability,
-                        style: TextStyle(
-                          color: reachabilityColor,
-                          fontSize: 11,
-                        ),
-                      ),
-                    ],
+        return Card(
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: 5,
+            ),
+            onTap: () => openConversation(peerId),
+            leading: CircleAvatar(
+              backgroundColor: meshBlueSoft,
+              foregroundColor: meshBlue,
+              child: Text(peerId.substring(0, 1).toUpperCase()),
+            ),
+            title: Text(
+              'Device ${peerId.substring(0, 8)}',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            subtitle: Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    latestMessage,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: unreadCount > 0 ? meshText : meshTextMuted,
+                      fontWeight: unreadCount > 0
+                          ? FontWeight.w600
+                          : FontWeight.normal,
+                    ),
                   ),
-                ),
-                trailing: unreadCount > 0
-                    ? Container(
-                        constraints: const BoxConstraints(minWidth: 22),
-                        height: 22,
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: meshBlue,
-                          borderRadius: BorderRadius.circular(11),
-                        ),
-                        child: Text(
-                          unreadCount > 99 ? '99+' : '$unreadCount',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      )
-                    : time.isNotEmpty
-                    ? Text(
-                        time,
-                        style: const TextStyle(
-                          color: meshTextMuted,
-                          fontSize: 11,
-                        ),
-                      )
-                    : const Icon(Icons.chevron_right, color: meshTextMuted),
+                  const SizedBox(height: 5),
+                  Text(
+                    reachability,
+                    style: TextStyle(color: reachabilityColor, fontSize: 11),
+                  ),
+                ],
               ),
-            );
-          },
+            ),
+            trailing: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                if (time.isNotEmpty)
+                  Text(
+                    time,
+                    style: const TextStyle(color: meshTextMuted, fontSize: 11),
+                  ),
+                if (unreadCount > 0) ...[
+                  const SizedBox(height: 5),
+                  Container(
+                    width: unreadCount > 99 ? 32 : 24,
+                    height: 24,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: meshBlue,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      unreadCount > 99 ? '99+' : '$unreadCount',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         );
       },
     );

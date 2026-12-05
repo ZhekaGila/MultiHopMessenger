@@ -1,36 +1,42 @@
-import 'package:uuid/uuid.dart';
-
 import 'dart:convert';
+
+import 'package:uuid/uuid.dart';
 
 class Message {
   final String id;
   final String senderId;
   final String receiverId;
   final String text;
+  final String? encryptedPayload;
   final DateTime createdAt;
   final String status;
   final int hopCount;
+  final bool isRead;
 
   Message({
     required this.id,
     required this.senderId,
     required this.receiverId,
     required this.text,
+    this.encryptedPayload,
     required this.createdAt,
     required this.status,
     required this.hopCount,
+    this.isRead = true,
   });
 
   factory Message.create({
     required String senderId,
     required String receiverId,
     required String text,
+    String? encryptedPayload,
   }) {
     return Message(
       id: Uuid().v4(),
       senderId: senderId,
       receiverId: receiverId,
       text: text,
+      encryptedPayload: encryptedPayload,
       createdAt: DateTime.now().toUtc(),
       status: 'pending',
       hopCount: 0,
@@ -38,12 +44,18 @@ class Message {
   }
 
   Map<String, dynamic> toJson() {
+    final payload = encryptedPayload;
+
+    if (payload == null || payload.isEmpty) {
+      throw StateError('Cannot send unencrypted message');
+    }
+
     return {
       'type': 'chat',
       'id': id,
       'senderId': senderId,
       'receiverId': receiverId,
-      'text': text,
+      'text': payload,
       'createdAt': createdAt.toUtc().toIso8601String(),
       'hopCount': hopCount,
     };
@@ -64,11 +76,22 @@ class Message {
       throw const FormatException('Not a chat message');
     }
 
+    final payload = data['text'] as String;
+    final encrypted = jsonDecode(payload);
+
+    if (encrypted is! Map<String, dynamic> ||
+        encrypted['ciphertext'] is! String ||
+        encrypted['nonce'] is! String ||
+        encrypted['mac'] is! String) {
+      throw const FormatException('Invalid encrypted payload');
+    }
+
     return Message(
       id: data['id'] as String,
       senderId: data['senderId'] as String,
       receiverId: data['receiverId'] as String,
-      text: data['text'] as String,
+      text: '',
+      encryptedPayload: payload,
       createdAt: DateTime.parse(data['createdAt'] as String),
       status: 'received',
       hopCount: data['hopCount'] as int,
@@ -81,9 +104,11 @@ class Message {
       'sender_id': senderId,
       'receiver_id': receiverId,
       'text': text,
+      'encrypted_payload': encryptedPayload,
       'created_at': createdAt.toIso8601String(),
       'status': status,
       'hop_count': hopCount,
+      'is_read': isRead ? 1 : 0,
     };
   }
 
@@ -93,21 +118,31 @@ class Message {
       senderId: map['sender_id'] as String,
       receiverId: map['receiver_id'] as String,
       text: map['text'] as String,
+      encryptedPayload: map['encrypted_payload'] as String?,
       createdAt: DateTime.parse(map['created_at'] as String),
       status: map['status'] as String,
       hopCount: map['hop_count'] as int,
+      isRead: (map['is_read'] as int? ?? 1) == 1,
     );
   }
 
-  Message copyWith({String? status, int? hopCount}) {
+  Message copyWith({
+    String? text,
+    String? encryptedPayload,
+    String? status,
+    int? hopCount,
+    bool? isRead,
+  }) {
     return Message(
       id: id,
       senderId: senderId,
       receiverId: receiverId,
-      text: text,
+      text: text ?? this.text,
+      encryptedPayload: encryptedPayload ?? this.encryptedPayload,
       createdAt: createdAt,
       status: status ?? this.status,
       hopCount: hopCount ?? this.hopCount,
+      isRead: isRead ?? this.isRead,
     );
   }
 }

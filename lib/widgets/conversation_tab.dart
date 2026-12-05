@@ -63,6 +63,29 @@ extension _ConversationTabBuilder on _HomeScreenState {
             ],
           ),
         ),
+        if (!routeAvailable)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: meshSurfaceRaised,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: const Row(
+              children: [
+                Icon(Icons.cloud_off, color: meshTextMuted, size: 20),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'No route available. Messages will be queued '
+                    'until a connection becomes available.',
+                    style: TextStyle(color: meshTextMuted, fontSize: 12),
+                  ),
+                ),
+              ],
+            ),
+          ),
         Expanded(
           child: conversationMessages.isEmpty
               ? const Center(
@@ -113,14 +136,36 @@ extension _ConversationTabBuilder on _HomeScreenState {
                               ),
                             ),
                             const SizedBox(height: 4),
-                            Text(
-                              time,
-                              style: TextStyle(
-                                color: isMine
-                                    ? meshBlueSoft
-                                    : meshTextMuted,
-                                fontSize: 10,
-                              ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  time,
+                                  style: TextStyle(
+                                    color: isMine
+                                        ? meshBlueSoft
+                                        : meshTextMuted,
+                                    fontSize: 10,
+                                  ),
+                                ),
+                                if (isMine) ...[
+                                  const SizedBox(width: 5),
+                                  Tooltip(
+                                    message: message.status,
+                                    child: Icon(
+                                      message.status == 'delivered'
+                                          ? Icons.done_all
+                                          : message.status == 'forwarded'
+                                          ? Icons.check
+                                          : message.status == 'sent'
+                                          ? Icons.check
+                                          : Icons.access_time,
+                                      size: 14,
+                                      color: meshBlueSoft,
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
                           ],
                         ),
@@ -144,13 +189,13 @@ extension _ConversationTabBuilder on _HomeScreenState {
                 Expanded(
                   child: TextField(
                     controller: messageController,
-                    enabled: !sending && routeAvailable,
+                    enabled: !sending,
                     textInputAction: TextInputAction.send,
                     onSubmitted: (_) => sendConversationMessage(),
                     decoration: InputDecoration(
                       hintText: routeAvailable
                           ? 'Message'
-                          : 'Waiting for connection',
+                          : 'Message (offline)',
                       filled: false,
                       border: InputBorder.none,
                       enabledBorder: InputBorder.none,
@@ -164,9 +209,7 @@ extension _ConversationTabBuilder on _HomeScreenState {
                   ),
                 ),
                 IconButton.filled(
-                  onPressed: sending || !routeAvailable
-                      ? null
-                      : sendConversationMessage,
+                  onPressed: sending ? null : sendConversationMessage,
                   style: IconButton.styleFrom(
                     backgroundColor: meshBlue,
                     foregroundColor: Colors.white,

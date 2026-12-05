@@ -3,6 +3,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../models/network_log.dart';
 import '../models/message.dart';
+import '../models/receipt.dart';
 
 class DatabaseHelper {
   DatabaseHelper._();
@@ -35,6 +36,31 @@ class DatabaseHelper {
     ''');
   }
 
+  static Future<void> _createReceiptsTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE receipts (
+        id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        receiver_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        hop_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending'
+      )
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_receipts_status
+      ON receipts(status)
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_receipts_message_id
+      ON receipts(message_id)
+    ''');
+  }
+
   Future<Database> get database async {
     if (_database != null) return _database!;
 
@@ -43,7 +69,7 @@ class DatabaseHelper {
 
     _database = await openDatabase(
       path,
-      version: 2,
+      version: 5,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE messages (
@@ -51,6 +77,8 @@ class DatabaseHelper {
             sender_id TEXT NOT NULL,
             receiver_id TEXT NOT NULL,
             text TEXT NOT NULL,
+            encrypted_payload TEXT,
+            is_read INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             status TEXT NOT NULL,
             hop_count INTEGER NOT NULL DEFAULT 0
@@ -68,10 +96,27 @@ class DatabaseHelper {
         ''');
 
         await _createNetworkLogsTable(db);
+        await _createReceiptsTable(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await _createNetworkLogsTable(db);
+        }
+
+        if (oldVersion < 3) {
+          await db.execute('''
+            ALTER TABLE messages
+            ADD COLUMN encrypted_payload TEXT
+          ''');
+        }
+        if (oldVersion < 4) {
+          await db.execute('''
+            ALTER TABLE messages
+            ADD COLUMN is_read INTEGER NOT NULL DEFAULT 1
+          ''');
+        }
+        if (oldVersion < 5) {
+          await _createReceiptsTable(db);
         }
       },
     );
@@ -90,19 +135,348 @@ class DatabaseHelper {
     return rowId != 0;
   }
 
+  Future<bool> insertReceipt(Receipt receipt) async {
+    final db = await database;
+
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'receipts',
+        where: 'id = ?',
+        whereArgs: [receipt.id],
+        limit: 1,
+      );
+
+      if (rows.isNotEmpty) {
+        final existing = Receipt.fromMap(rows.first);
+
+        if (existing.messageId != receipt.messageId ||
+            existing.type != receipt.type ||
+            existing.senderId != receipt.senderId ||
+            existing.receiverId != receipt.receiverId) {
+          throw StateError('Conflicting receipt ID: ${receipt.id}');
+        }
+
+        return false;
+      }
+
+      await txn.insert(
+        'receipts',
+        receipt.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.abort,
+      );
+
+      return true;
+    });
+  }
+
+  Future<bool> insertMessageWithReceipt(
+    Message message,
+    Receipt receipt,
+  ) async {
+    final db = await database;
+
+    return db.transaction((txn) async {
+      final existingMessages = await txn.query(
+        'messages',
+        where: 'id = ?',
+        whereArgs: [message.id],
+        limit: 1,
+      );
+
+      final isNewMessage = existingMessages.isEmpty;
+
+      if (isNewMessage) {
+        await txn.insert(
+          'messages',
+          message.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.abort,
+        );
+      } else {
+        final existing = Message.fromMap(existingMessages.first);
+
+        if (existing.senderId != message.senderId ||
+            existing.receiverId != message.receiverId ||
+            existing.encryptedPayload != message.encryptedPayload) {
+          throw StateError('Conflicting message ID: ${message.id}');
+        }
+      }
+
+      await txn.insert(
+        'receipts',
+        receipt.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+
+      if (isNewMessage && message.isRead) {
+        final readReceipt = Receipt(
+          messageId: message.id,
+          type: 'read_ack',
+          senderId: message.receiverId,
+          receiverId: message.senderId,
+          createdAt: DateTime.now().toUtc(),
+        );
+
+        await txn.insert(
+          'receipts',
+          readReceipt.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+
+      return isNewMessage;
+    });
+  }
+
+  Future<Receipt?> getReceiptById(String receiptId) async {
+    final db = await database;
+
+    final rows = await db.query(
+      'receipts',
+      where: 'id = ?',
+      whereArgs: [receiptId],
+      limit: 1,
+    );
+
+    if (rows.isEmpty) {
+      return null;
+    }
+
+    return Receipt.fromMap(rows.first);
+  }
+
+  Future<List<Receipt>> getPendingReceipts() async {
+    final db = await database;
+
+    final rows = await db.query(
+      'receipts',
+      where: 'status = ?',
+      whereArgs: ['pending'],
+      orderBy: 'created_at ASC',
+    );
+
+    return rows.map(Receipt.fromMap).toList();
+  }
+
+  Future<void> updateReceiptStatus(String receiptId, String status) async {
+    if (status != 'forwarded' && status != 'delivered') {
+      throw ArgumentError('Invalid receipt status: $status');
+    }
+
+    final db = await database;
+
+    await db.update(
+      'receipts',
+      {'status': status},
+      where: 'id = ? AND status = ?',
+      whereArgs: [receiptId, 'pending'],
+    );
+  }
+
+  Future<Message?> processFinalReceipt(
+    Receipt receipt,
+    String localDeviceId,
+  ) async {
+    if (receipt.receiverId != localDeviceId) {
+      return null;
+    }
+
+    final targetRank = switch (receipt.type) {
+      'delivery_ack' => 2,
+      'read_ack' => 3,
+      _ => null,
+    };
+
+    if (targetRank == null) {
+      return null;
+    }
+
+    final newStatus = targetRank == 2 ? 'delivered' : 'read';
+
+    final db = await database;
+
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'messages',
+        where: 'id = ?',
+        whereArgs: [receipt.messageId],
+        limit: 1,
+      );
+
+      if (rows.isEmpty) {
+        return null;
+      }
+
+      final message = Message.fromMap(rows.first);
+
+      if (message.senderId != localDeviceId ||
+          message.senderId != receipt.receiverId ||
+          message.receiverId != receipt.senderId) {
+        return null;
+      }
+
+      const statusRanks = {
+        'pending': 0,
+        'forwarded': 1,
+        'delivered': 2,
+        'read': 3,
+      };
+
+      final currentRank = statusRanks[message.status];
+
+      if (currentRank == null) {
+        return null;
+      }
+
+      final existingReceipts = await txn.query(
+        'receipts',
+        where: 'id = ?',
+        whereArgs: [receipt.id],
+        limit: 1,
+      );
+
+      if (existingReceipts.isNotEmpty) {
+        final existing = Receipt.fromMap(existingReceipts.first);
+
+        if (existing.messageId != receipt.messageId ||
+            existing.type != receipt.type ||
+            existing.senderId != receipt.senderId ||
+            existing.receiverId != receipt.receiverId) {
+          throw StateError('Conflicting receipt ID: ${receipt.id}');
+        }
+
+        await txn.update(
+          'receipts',
+          {'status': 'delivered'},
+          where: 'id = ?',
+          whereArgs: [receipt.id],
+        );
+      } else {
+        await txn.insert('receipts', {
+          ...receipt.toMap(),
+          'status': 'delivered',
+        }, conflictAlgorithm: ConflictAlgorithm.abort);
+      }
+
+      if (targetRank > currentRank) {
+        await txn.update(
+          'messages',
+          {'status': newStatus},
+          where: 'id = ?',
+          whereArgs: [message.id],
+        );
+
+        return message.copyWith(status: newStatus);
+      }
+
+      return message;
+    });
+  }
+
   Future<List<Message>> getAllMessages() async {
     final db = await database;
     final rows = await db.query('messages', orderBy: 'created_at ASC');
     return rows.map(Message.fromMap).toList();
   }
 
-  Future<void> updateMessageStatus(String messageId, String status) async {
+  Future<Map<String, int>> getUnreadCounts(String localDeviceId) async {
     final db = await database;
+
+    final rows = await db.rawQuery(
+      '''
+      SELECT
+        sender_id,
+        COUNT(*) AS unread_count
+      FROM messages
+      WHERE receiver_id = ?
+        AND is_read = 0
+      GROUP BY sender_id
+      ''',
+      [localDeviceId],
+    );
+
+    return {
+      for (final row in rows)
+        row['sender_id'] as String: row['unread_count'] as int,
+    };
+  }
+
+  Future<void> markConversationAsRead(
+    String localDeviceId,
+    String peerId,
+  ) async {
+    final db = await database;
+
+    await db.transaction((txn) async {
+      final unreadRows = await txn.query(
+        'messages',
+        where: '''
+          sender_id = ?
+          AND receiver_id = ?
+          AND is_read = 0
+          AND status = ?
+        ''',
+        whereArgs: [peerId, localDeviceId, 'received'],
+      );
+
+      for (final row in unreadRows) {
+        final message = Message.fromMap(row);
+
+        final readReceipt = Receipt(
+          messageId: message.id,
+          type: 'read_ack',
+          senderId: localDeviceId,
+          receiverId: peerId,
+          createdAt: DateTime.now().toUtc(),
+        );
+
+        await txn.insert(
+          'receipts',
+          readReceipt.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+
+        await txn.update(
+          'messages',
+          {'is_read': 1},
+          where: 'id = ?',
+          whereArgs: [message.id],
+        );
+      }
+    });
+  }
+
+  Future<void> updateMessageStatus(String messageId, String status) async {
+    const statusRanks = {
+      'pending': 0,
+      'forwarded': 1,
+      'delivered': 2,
+      'read': 3,
+    };
+
+    final newRank = statusRanks[status];
+
+    if (newRank == null) {
+      throw ArgumentError('Invalid message status: $status');
+    }
+
+    final db = await database;
+
     await db.update(
       'messages',
       {'status': status},
-      where: 'id = ?',
-      whereArgs: [messageId],
+      where: '''
+        id = ?
+        AND (
+          CASE status
+            WHEN 'pending' THEN 0
+            WHEN 'forwarded' THEN 1
+            WHEN 'delivered' THEN 2
+            WHEN 'read' THEN 3
+            ELSE 999
+          END
+        ) < ?
+      ''',
+      whereArgs: [messageId, newRank],
     );
   }
 
@@ -155,13 +529,16 @@ class DatabaseHelper {
 
     final rows = await db.rawQuery(
       '''
-      SELECT DISTINCT
+      SELECT
         CASE
           WHEN sender_id = ? THEN receiver_id
           ELSE sender_id
-        END AS peer_id
+        END AS peer_id,
+        MAX(created_at) AS last_message_at
       FROM messages
       WHERE sender_id = ? OR receiver_id = ?
+      GROUP BY peer_id
+      ORDER BY last_message_at DESC
       ''',
       [localDeviceId, localDeviceId, localDeviceId],
     );
