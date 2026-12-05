@@ -61,6 +61,16 @@ class DatabaseHelper {
     ''');
   }
 
+  static Future<void> _createDevicePublicKeysTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE device_public_keys (
+        device_id TEXT PRIMARY KEY,
+        public_key TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    ''');
+  }
+
   Future<Database> get database async {
     if (_database != null) return _database!;
 
@@ -69,7 +79,7 @@ class DatabaseHelper {
 
     _database = await openDatabase(
       path,
-      version: 5,
+      version: 6,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE messages (
@@ -97,6 +107,7 @@ class DatabaseHelper {
 
         await _createNetworkLogsTable(db);
         await _createReceiptsTable(db);
+        await _createDevicePublicKeysTable(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -118,10 +129,68 @@ class DatabaseHelper {
         if (oldVersion < 5) {
           await _createReceiptsTable(db);
         }
+        if (oldVersion < 6) {
+          await _createDevicePublicKeysTable(db);
+        }
       },
     );
 
     return _database!;
+  }
+
+  Future<bool> saveDevicePublicKey(String deviceId, String publicKey) async {
+    final db = await database;
+
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'device_public_keys',
+        where: 'device_id = ?',
+        whereArgs: [deviceId],
+        limit: 1,
+      );
+
+      if (rows.isNotEmpty) {
+        final existingKey = rows.first['public_key'] as String;
+
+        return existingKey == publicKey;
+      }
+
+      await txn.insert('device_public_keys', {
+        'device_id': deviceId,
+        'public_key': publicKey,
+        'created_at': DateTime.now().toUtc().toIso8601String(),
+      }, conflictAlgorithm: ConflictAlgorithm.abort);
+
+      return true;
+    });
+  }
+
+  Future<String?> getDevicePublicKey(String deviceId) async {
+    final db = await database;
+
+    final rows = await db.query(
+      'device_public_keys',
+      where: 'device_id = ?',
+      whereArgs: [deviceId],
+      limit: 1,
+    );
+
+    if (rows.isEmpty) {
+      return null;
+    }
+
+    return rows.first['public_key'] as String;
+  }
+
+  Future<Map<String, String>> getAllDevicePublicKeys() async {
+    final db = await database;
+
+    final rows = await db.query('device_public_keys');
+
+    return {
+      for (final row in rows)
+        row['device_id'] as String: row['public_key'] as String,
+    };
   }
 
   Future<bool> insertMessage(Message message) async {

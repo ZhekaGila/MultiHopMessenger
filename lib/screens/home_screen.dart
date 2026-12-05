@@ -68,6 +68,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   final Map<String, String> peerIdsByAddress = {};
 
+  final Map<String, String> publicKeysByDeviceId = {};
+
   final Map<String, Set<String>> receiptAckExpectedPeers = {};
 
   Timer? receiptRetryTimer;
@@ -205,10 +207,66 @@ class _HomeScreenState extends State<HomeScreen> {
 
     final helloPacket = routingService.createHelloPacket(localDeviceId);
 
+    try {
+      final publicKey = await KeyManagementService.instance.getPublicKey();
+
+      helloPacket['publicKey'] = publicKey;
+    } catch (e) {
+      debugPrint('HELLO public key error: $e');
+    }
+
     final success = await sendPacketToDevice(address, jsonEncode(helloPacket));
 
     if (!success) {
       debugPrint('HELLO failed for $address');
+    }
+  }
+
+  Future<bool> rememberPeerPublicKey(String deviceId, dynamic publicKey) async {
+    if (deviceId.isEmpty ||
+        deviceId == localDeviceId ||
+        publicKey is! String ||
+        publicKey.length != 44) {
+      return false;
+    }
+
+    try {
+      final keyBytes = base64Decode(publicKey);
+
+      if (keyBytes.length != 32 || keyBytes.every((byte) => byte == 0)) {
+        debugPrint('Invalid public key from $deviceId');
+        return false;
+      }
+
+      final normalizedKey = base64Encode(keyBytes);
+
+      final accepted = await DatabaseHelper.instance.saveDevicePublicKey(
+        deviceId,
+        normalizedKey,
+      );
+
+      if (!accepted) {
+        debugPrint('Public key conflict for $deviceId');
+
+        return false;
+      }
+
+      if (!mounted) return false;
+
+      final isNew = !publicKeysByDeviceId.containsKey(deviceId);
+
+      publicKeysByDeviceId[deviceId] = normalizedKey;
+
+      if (isNew) {
+        debugPrint('Public key saved for $deviceId');
+
+        debugPrint('Known public keys: ${publicKeysByDeviceId.length}');
+      }
+
+      return true;
+    } catch (e) {
+      debugPrint('Public key validation error: $e');
+      return false;
     }
   }
 
@@ -614,7 +672,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void handleIncomingPacket(String raw, String senderAddress) {
+  Future<void> handleIncomingPacket(String raw, String senderAddress) async {
     try {
       final data = jsonDecode(raw);
 
@@ -721,6 +779,22 @@ class _HomeScreenState extends State<HomeScreen> {
             peerIdsByAddress[senderAddress] = receivedDeviceId;
             status = 'Peer UUID received from $senderAddress';
           });
+          if (data.containsKey('publicKey')) {
+            final accepted = await rememberPeerPublicKey(
+              receivedDeviceId,
+              data['publicKey'],
+            );
+
+            if (!mounted ||
+                !connectedAddresses.contains(senderAddress) ||
+                peerIdsByAddress[senderAddress] != receivedDeviceId) {
+              return;
+            }
+
+            if (!accepted) {
+              debugPrint('HELLO public key rejected: $receivedDeviceId');
+            }
+          }
 
           forwardMessagesToPeer(senderAddress);
 
@@ -1275,7 +1349,17 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> initializeDeviceIdentity() async {
     try {
       final id = await DeviceIdentity.getOrCreateDeviceId();
+
+      final savedPublicKeys = await DatabaseHelper.instance
+          .getAllDevicePublicKeys();
+
       if (!mounted) return;
+
+      savedPublicKeys.remove(id);
+
+      publicKeysByDeviceId.addAll(savedPublicKeys);
+
+      debugPrint('Loaded public keys: ${publicKeysByDeviceId.length}');
 
       setState(() {
         localDeviceId = id;
