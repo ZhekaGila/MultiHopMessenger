@@ -15,6 +15,8 @@ class KeyManagementService {
 
   final X25519 _algorithm = X25519();
 
+  final Hkdf _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+
   Future<SimpleKeyPair>? _keyPairFuture;
 
   Future<SimpleKeyPair> getOrCreateKeyPair() {
@@ -80,5 +82,32 @@ class KeyManagementService {
     }
 
     return sharedSecret;
+  }
+
+  Future<SecretKey> deriveMessageKey({
+    required String remotePublicKey,
+    required String senderId,
+    required String receiverId,
+  }) async {
+    if (senderId.isEmpty || receiverId.isEmpty || senderId == receiverId) {
+      throw ArgumentError('Invalid message participants');
+    }
+
+    final sharedSecret = await deriveSharedSecret(remotePublicKey);
+
+    final salt = utf8.encode('multihop-messenger-hkdf-v1');
+
+    final info = utf8.encode(
+      jsonEncode([
+        'multihop-messenger',
+        'aes-256-gcm',
+        'chat',
+        1,
+        senderId,
+        receiverId,
+      ]),
+    );
+
+    return _hkdf.deriveKey(secretKey: sharedSecret, nonce: salt, info: info);
   }
 }
