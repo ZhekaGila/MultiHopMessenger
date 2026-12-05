@@ -68,6 +68,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   final Map<String, String> peerIdsByAddress = {};
 
+  final Map<String, String> publicKeysByDeviceId = {};
+
   final Map<String, Set<String>> receiptAckExpectedPeers = {};
 
   Timer? receiptRetryTimer;
@@ -77,6 +79,13 @@ class _HomeScreenState extends State<HomeScreen> {
   final Map<String, RouteEntry> reachablePeers = {};
 
   static const int maxHopCount = 5;
+
+  final endToEndEncryptionService = EndToEndEncryptionService.instance;
+
+  static const bool enableE2ee = bool.fromEnvironment(
+    'ENABLE_E2EE',
+    defaultValue: false,
+  );
 
   bool get isConnected => connectedAddresses.isNotEmpty;
 
@@ -205,10 +214,191 @@ class _HomeScreenState extends State<HomeScreen> {
 
     final helloPacket = routingService.createHelloPacket(localDeviceId);
 
+    try {
+      final publicKey = await KeyManagementService.instance.getPublicKey();
+
+      helloPacket['publicKey'] = publicKey;
+    } catch (e) {
+      debugPrint('HELLO public key error: $e');
+    }
+
     final success = await sendPacketToDevice(address, jsonEncode(helloPacket));
 
     if (!success) {
       debugPrint('HELLO failed for $address');
+    }
+  }
+
+  Future<bool> rememberPeerPublicKey(String deviceId, dynamic publicKey) async {
+    if (deviceId.isEmpty ||
+        deviceId == localDeviceId ||
+        publicKey is! String ||
+        publicKey.length != 44) {
+      return false;
+    }
+
+    try {
+      final keyBytes = base64Decode(publicKey);
+
+      if (keyBytes.length != 32 || keyBytes.every((byte) => byte == 0)) {
+        debugPrint('Invalid public key from $deviceId');
+        return false;
+      }
+
+      final normalizedKey = base64Encode(keyBytes);
+
+      final accepted = await DatabaseHelper.instance.saveDevicePublicKey(
+        deviceId,
+        normalizedKey,
+      );
+
+      if (!accepted) {
+        debugPrint('Public key conflict for $deviceId');
+
+        return false;
+      }
+
+      if (!mounted) return false;
+
+      final isNew = !publicKeysByDeviceId.containsKey(deviceId);
+
+      publicKeysByDeviceId[deviceId] = normalizedKey;
+
+      if (kDebugMode) {
+        final fingerprint = await KeyVerificationService.instance
+            .getPeerFingerprint(deviceId);
+
+        final verified = await KeyVerificationService.instance.isPeerVerified(
+          deviceId,
+        );
+
+        debugPrint('PEER DEVICE ID: $deviceId');
+        debugPrint('PEER FINGERPRINT: $fingerprint');
+        debugPrint('PEER VERIFIED: $verified');
+      }
+
+      if (isNew) {
+        debugPrint('Public key saved for $deviceId');
+
+        debugPrint('Known public keys: ${publicKeysByDeviceId.length}');
+      }
+
+      return true;
+    } catch (e) {
+      debugPrint('Public key validation error: $e');
+      return false;
+    }
+  }
+
+  Future<void> sendPublicKeys(String address) async {
+    if (!mounted ||
+        localDeviceId.isEmpty ||
+        !connectedAddresses.contains(address) ||
+        peerIdsByAddress[address] == null) {
+      return;
+    }
+
+    try {
+      final localPublicKey = await KeyManagementService.instance.getPublicKey();
+
+      if (!mounted || !connectedAddresses.contains(address)) {
+        return;
+      }
+
+      final keys = <String, String>{
+        ...publicKeysByDeviceId,
+        localDeviceId: localPublicKey,
+      };
+
+      final packet = {
+        'type': 'public_keys',
+        'deviceId': localDeviceId,
+        'keys': keys,
+      };
+
+      final success = await sendPacketToDevice(address, jsonEncode(packet));
+
+      if (success) {
+        debugPrint('Public keys sent to $address: ${keys.length}');
+      }
+    } catch (e) {
+      debugPrint('Public keys sending error: $e');
+    }
+  }
+
+  Future<void> broadcastPublicKeys({String? excludeAddress}) async {
+    final addresses = List<String>.from(connectedAddresses);
+
+    for (final address in addresses) {
+      if (!mounted) return;
+
+      if (address == excludeAddress) {
+        continue;
+      }
+
+      if (peerIdsByAddress[address] == null) {
+        continue;
+      }
+
+      await sendPublicKeys(address);
+    }
+  }
+
+  Future<void> handleIncomingPublicKeys(
+    Map<String, dynamic> data,
+    String senderAddress,
+  ) async {
+    if (!mounted ||
+        localDeviceId.isEmpty ||
+        !connectedAddresses.contains(senderAddress)) {
+      return;
+    }
+
+    final peerId = peerIdsByAddress[senderAddress];
+
+    if (peerId == null || data['deviceId'] != peerId) {
+      debugPrint('Public keys rejected: unknown peer');
+      return;
+    }
+
+    final receivedKeys = data['keys'];
+
+    if (receivedKeys is! Map<String, dynamic>) {
+      return;
+    }
+
+    if (receivedKeys.length > 1000) {
+      debugPrint('Public keys packet is too large');
+      return;
+    }
+
+    bool keysChanged = false;
+
+    for (final entry in receivedKeys.entries) {
+      if (!mounted) return;
+
+      final deviceId = entry.key;
+
+      if (deviceId == localDeviceId) {
+        continue;
+      }
+
+      final alreadyKnown = publicKeysByDeviceId.containsKey(deviceId);
+
+      final accepted = await rememberPeerPublicKey(deviceId, entry.value);
+
+      if (accepted && !alreadyKnown) {
+        keysChanged = true;
+      }
+    }
+
+    if (keysChanged && mounted) {
+      debugPrint(
+        'Public keys updated: '
+        '${publicKeysByDeviceId.length}',
+      );
+
+      await broadcastPublicKeys(excludeAddress: senderAddress);
     }
   }
 
@@ -371,27 +561,56 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<String> decryptIncomingMessage(Message message) async {
+    if (message.receiverId != localDeviceId) {
+      throw StateError('Cannot decrypt a message for another device');
+    }
+
+    final payload = message.encryptedPayload;
+
+    if (payload == null || payload.isEmpty) {
+      throw const FormatException('Missing encrypted payload');
+    }
+
+    final decoded = jsonDecode(payload);
+
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Invalid encrypted message');
+    }
+
+    final encrypted = <String, String>{};
+
+    for (final entry in decoded.entries) {
+      final value = entry.value;
+
+      if (value is! String) {
+        throw const FormatException('Invalid encrypted payload field');
+      }
+
+      encrypted[entry.key] = value;
+    }
+
+    if (message.isEndToEndEncrypted) {
+      return endToEndEncryptionService.decryptFromPeer(
+        encrypted: encrypted,
+        senderId: message.senderId,
+        localDeviceId: localDeviceId,
+      );
+    }
+
+    if (message.usesLegacyEncryption && !enableE2ee) {
+      return encryptionService.decrypt(encrypted, encryptionService.demoKey);
+    }
+
+    throw StateError('Unsupported or insecure encryption version');
+  }
+
   Future<void> saveReceivedJsonMessage(
     Message message,
     String senderAddress,
   ) async {
     try {
-      final payload = message.encryptedPayload;
-
-      if (payload == null || payload.isEmpty) {
-        throw const FormatException('Missing encrypted payload');
-      }
-
-      final encryptedData = jsonDecode(payload);
-
-      if (encryptedData is! Map<String, dynamic>) {
-        throw const FormatException('Invalid encrypted message');
-      }
-
-      final decryptedText = await encryptionService.decrypt(
-        encryptedData.map((key, value) => MapEntry(key, value.toString())),
-        encryptionService.demoKey,
-      );
+      final decryptedText = await decryptIncomingMessage(message);
 
       final isChatVisible =
           selectedTab == 0 && selectedPeerId == message.senderId;
@@ -486,6 +705,11 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       final isOriginalSender = message.senderId == localDeviceId;
+
+      if (enableE2ee && isOriginalSender && !message.isEndToEndEncrypted) {
+        debugPrint('Skipping legacy outgoing message: ${message.id}');
+        continue;
+      }
 
       final nextHopCount = isOriginalSender
           ? message.hopCount
@@ -614,7 +838,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void handleIncomingPacket(String raw, String senderAddress) {
+  Future<void> handleIncomingPacket(String raw, String senderAddress) async {
     try {
       final data = jsonDecode(raw);
 
@@ -623,6 +847,12 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       final packetType = data['type'];
+
+      if (packetType == 'public_keys') {
+        await handleIncomingPublicKeys(data, senderAddress);
+
+        return;
+      }
 
       if (packetType == 'delivery_ack' || packetType == 'read_ack') {
         handleIncomingReceipt(data, senderAddress);
@@ -721,12 +951,30 @@ class _HomeScreenState extends State<HomeScreen> {
             peerIdsByAddress[senderAddress] = receivedDeviceId;
             status = 'Peer UUID received from $senderAddress';
           });
+          if (data.containsKey('publicKey')) {
+            final accepted = await rememberPeerPublicKey(
+              receivedDeviceId,
+              data['publicKey'],
+            );
+
+            if (!mounted ||
+                !connectedAddresses.contains(senderAddress) ||
+                peerIdsByAddress[senderAddress] != receivedDeviceId) {
+              return;
+            }
+
+            if (!accepted) {
+              debugPrint('HELLO public key rejected: $receivedDeviceId');
+            }
+          }
 
           forwardMessagesToPeer(senderAddress);
 
           broadcastRoutes();
 
           unawaited(forwardPendingReceipts());
+
+          unawaited(broadcastPublicKeys());
         }
 
         return;
@@ -809,6 +1057,33 @@ class _HomeScreenState extends State<HomeScreen> {
         if (updatedMessage == null) {
           debugPrint('Final receipt rejected: ${receipt.id}');
           return;
+        }
+
+        if (mounted) {
+          final index = conversationMessages.indexWhere(
+            (item) => item.id == updatedMessage.id,
+          );
+
+          if (index != -1) {
+            const statusRanks = {
+              'pending': 0,
+              'forwarded': 1,
+              'delivered': 2,
+              'read': 3,
+            };
+
+            final currentRank =
+                statusRanks[conversationMessages[index].status] ?? -1;
+
+            final updatedRank = statusRanks[updatedMessage.status] ?? -1;
+
+            if (updatedRank > currentRank) {
+              setState(() {
+                conversationMessages[index] = conversationMessages[index]
+                    .copyWith(status: updatedMessage.status);
+              });
+            }
+          }
         }
 
         debugPrint(
@@ -1275,14 +1550,36 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> initializeDeviceIdentity() async {
     try {
       final id = await DeviceIdentity.getOrCreateDeviceId();
+
+      final savedPublicKeys = await DatabaseHelper.instance
+          .getAllDevicePublicKeys();
+
       if (!mounted) return;
+
+      savedPublicKeys.remove(id);
+
+      publicKeysByDeviceId.addAll(savedPublicKeys);
+
+      debugPrint('Loaded public keys: ${publicKeysByDeviceId.length}');
 
       setState(() {
         localDeviceId = id;
       });
 
+      if (kDebugMode) {
+        final fingerprint = await KeyManagementService.instance
+            .getLocalFingerprint(id);
+
+        debugPrint('LOCAL DEVICE ID: $id');
+        debugPrint('LOCAL FINGERPRINT: $fingerprint');
+      }
+
       await DatabaseHelper.instance.migrateLegacySenderId(id);
       await loadConversations();
+
+      if (kDebugMode) {
+        await debugVerifyPeer();
+      }
 
       if (isConnected) {
         for (final address in connectedAddresses) {
@@ -1294,6 +1591,44 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         status = 'Device identity error: $e';
       });
+    }
+  }
+
+  Future<void> debugVerifyPeer() async {
+    if (!kDebugMode) return;
+
+    const deviceId = String.fromEnvironment('VERIFY_PEER_ID');
+
+    const trustedFingerprint = String.fromEnvironment(
+      'VERIFY_PEER_FINGERPRINT',
+    );
+
+    if (deviceId.isEmpty || trustedFingerprint.isEmpty) {
+      return;
+    }
+
+    if (deviceId == localDeviceId) {
+      debugPrint('Cannot verify own device');
+      return;
+    }
+
+    try {
+      final service = KeyVerificationService.instance;
+
+      final verified = await service.verifyPeer(
+        deviceId: deviceId,
+        trustedFingerprint: trustedFingerprint,
+      );
+
+      debugPrint('VERIFICATION RESULT: $verified');
+
+      debugPrint('VERIFICATION DEVICE: $deviceId');
+
+      final savedStatus = await service.isPeerVerified(deviceId);
+
+      debugPrint('SAVED VERIFICATION STATUS: $savedStatus');
+    } catch (e) {
+      debugPrint('Verification error: $e');
     }
   }
 
@@ -1376,6 +1711,28 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<String> encryptOutgoingMessage({
+    required String text,
+    required String receiverId,
+  }) async {
+    if (enableE2ee) {
+      final encrypted = await endToEndEncryptionService.encryptForPeer(
+        plaintext: text,
+        localDeviceId: localDeviceId,
+        receiverId: receiverId,
+      );
+
+      return jsonEncode(encrypted);
+    }
+
+    final encrypted = await encryptionService.encrypt(
+      text,
+      encryptionService.demoKey,
+    );
+
+    return jsonEncode(encrypted);
+  }
+
   Future<void> sendConversationMessage() async {
     final peerId = selectedPeerId;
     final text = messageController.text.trim();
@@ -1389,12 +1746,10 @@ class _HomeScreenState extends State<HomeScreen> {
     });
 
     try {
-      final encrypted = await encryptionService.encrypt(
-        text,
-        encryptionService.demoKey,
+      final encryptedPayload = await encryptOutgoingMessage(
+        text: text,
+        receiverId: peerId,
       );
-
-      final encryptedPayload = jsonEncode(encrypted);
 
       final message = Message.create(
         senderId: localDeviceId,
