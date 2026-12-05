@@ -595,6 +595,8 @@ class _HomeScreenState extends State<HomeScreen> {
         encrypted: encrypted,
         senderId: message.senderId,
         localDeviceId: localDeviceId,
+        messageId: message.id,
+        createdAt: message.createdAt,
       );
     }
 
@@ -1714,12 +1716,16 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<String> encryptOutgoingMessage({
     required String text,
     required String receiverId,
+    required String messageId,
+    required DateTime createdAt,
   }) async {
     if (enableE2ee) {
       final encrypted = await endToEndEncryptionService.encryptForPeer(
         plaintext: text,
         localDeviceId: localDeviceId,
         receiverId: receiverId,
+        messageId: messageId,
+        createdAt: createdAt,
       );
 
       return jsonEncode(encrypted);
@@ -1746,17 +1752,20 @@ class _HomeScreenState extends State<HomeScreen> {
     });
 
     try {
-      final encryptedPayload = await encryptOutgoingMessage(
-        text: text,
-        receiverId: peerId,
-      );
-
-      final message = Message.create(
+      final draftMessage = Message.create(
         senderId: localDeviceId,
         receiverId: peerId,
         text: text,
-        encryptedPayload: encryptedPayload,
       );
+
+      final encryptedPayload = await encryptOutgoingMessage(
+        text: text,
+        receiverId: peerId,
+        messageId: draftMessage.id,
+        createdAt: draftMessage.createdAt,
+      );
+
+      final message = draftMessage.copyWith(encryptedPayload: encryptedPayload);
 
       final inserted = await DatabaseHelper.instance.insertMessage(message);
 

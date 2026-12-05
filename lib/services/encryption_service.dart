@@ -13,13 +13,18 @@ class EncryptionService {
     List<int>.generate(32, (index) => index + 1),
   );
 
-  Future<Map<String, String>> encrypt(String plaintext, SecretKey key) async {
+  Future<Map<String, String>> encrypt(
+    String plaintext,
+    SecretKey key, {
+    List<int> associatedData = const [],
+  }) async {
     final nonce = algorithm.newNonce();
 
     final secretBox = await algorithm.encrypt(
       utf8.encode(plaintext),
       secretKey: key,
       nonce: nonce,
+      aad: associatedData,
     );
 
     return {
@@ -29,14 +34,22 @@ class EncryptionService {
     };
   }
 
-  Future<String> decrypt(Map<String, String> encrypted, SecretKey key) async {
+  Future<String> decrypt(
+    Map<String, String> encrypted,
+    SecretKey key, {
+    List<int> associatedData = const [],
+  }) async {
     final secretBox = SecretBox(
       base64Decode(encrypted['ciphertext']!),
       nonce: base64Decode(encrypted['nonce']!),
       mac: Mac(base64Decode(encrypted['mac']!)),
     );
 
-    final plaintext = await algorithm.decrypt(secretBox, secretKey: key);
+    final plaintext = await algorithm.decrypt(
+      secretBox,
+      secretKey: key,
+      aad: associatedData,
+    );
 
     return utf8.decode(plaintext);
   }
