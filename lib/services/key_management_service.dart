@@ -52,4 +52,33 @@ class KeyManagementService {
 
     return base64Encode(publicKey.bytes);
   }
+
+  Future<SecretKey> deriveSharedSecret(String remotePublicKey) async {
+    final remoteKeyBytes = base64Decode(remotePublicKey);
+
+    if (remoteKeyBytes.length != 32) {
+      throw ArgumentError('Invalid X25519 public key length');
+    }
+
+    if (remoteKeyBytes.every((byte) => byte == 0)) {
+      throw ArgumentError('Invalid X25519 public key');
+    }
+
+    final localKeyPair = await getOrCreateKeyPair();
+
+    final remoteKey = SimplePublicKey(remoteKeyBytes, type: KeyPairType.x25519);
+
+    final sharedSecret = await _algorithm.sharedSecretKey(
+      keyPair: localKeyPair,
+      remotePublicKey: remoteKey,
+    );
+
+    final secretBytes = await sharedSecret.extractBytes();
+
+    if (secretBytes.length != 32 || secretBytes.every((byte) => byte == 0)) {
+      throw StateError('Invalid X25519 shared secret');
+    }
+
+    return sharedSecret;
+  }
 }
