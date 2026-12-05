@@ -14,6 +14,10 @@ import 'services/message_service.dart';
 import 'services/network_logger.dart';
 import 'services/encryption_service.dart';
 import 'services/key_management_service.dart';
+import 'services/key_verification_service.dart';
+
+import 'package:flutter/foundation.dart';
+
 import 'theme/mesh_theme.dart';
 
 import 'dart:convert';

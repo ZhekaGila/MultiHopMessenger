@@ -257,6 +257,19 @@ class _HomeScreenState extends State<HomeScreen> {
 
       publicKeysByDeviceId[deviceId] = normalizedKey;
 
+      if (kDebugMode) {
+        final fingerprint = await KeyVerificationService.instance
+            .getPeerFingerprint(deviceId);
+
+        final verified = await KeyVerificationService.instance.isPeerVerified(
+          deviceId,
+        );
+
+        debugPrint('PEER DEVICE ID: $deviceId');
+        debugPrint('PEER FINGERPRINT: $fingerprint');
+        debugPrint('PEER VERIFIED: $verified');
+      }
+
       if (isNew) {
         debugPrint('Public key saved for $deviceId');
 
@@ -1485,8 +1498,20 @@ class _HomeScreenState extends State<HomeScreen> {
         localDeviceId = id;
       });
 
+      if (kDebugMode) {
+        final fingerprint = await KeyManagementService.instance
+            .getLocalFingerprint(id);
+
+        debugPrint('LOCAL DEVICE ID: $id');
+        debugPrint('LOCAL FINGERPRINT: $fingerprint');
+      }
+
       await DatabaseHelper.instance.migrateLegacySenderId(id);
       await loadConversations();
+
+      if (kDebugMode) {
+        await debugVerifyPeer();
+      }
 
       if (isConnected) {
         for (final address in connectedAddresses) {
@@ -1498,6 +1523,44 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         status = 'Device identity error: $e';
       });
+    }
+  }
+
+  Future<void> debugVerifyPeer() async {
+    if (!kDebugMode) return;
+
+    const deviceId = String.fromEnvironment('VERIFY_PEER_ID');
+
+    const trustedFingerprint = String.fromEnvironment(
+      'VERIFY_PEER_FINGERPRINT',
+    );
+
+    if (deviceId.isEmpty || trustedFingerprint.isEmpty) {
+      return;
+    }
+
+    if (deviceId == localDeviceId) {
+      debugPrint('Cannot verify own device');
+      return;
+    }
+
+    try {
+      final service = KeyVerificationService.instance;
+
+      final verified = await service.verifyPeer(
+        deviceId: deviceId,
+        trustedFingerprint: trustedFingerprint,
+      );
+
+      debugPrint('VERIFICATION RESULT: $verified');
+
+      debugPrint('VERIFICATION DEVICE: $deviceId');
+
+      final savedStatus = await service.isPeerVerified(deviceId);
+
+      debugPrint('SAVED VERIFICATION STATUS: $savedStatus');
+    } catch (e) {
+      debugPrint('Verification error: $e');
     }
   }
 
