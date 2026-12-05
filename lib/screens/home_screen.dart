@@ -270,6 +270,118 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> sendPublicKeys(String address) async {
+    if (!mounted ||
+        localDeviceId.isEmpty ||
+        !connectedAddresses.contains(address) ||
+        peerIdsByAddress[address] == null) {
+      return;
+    }
+
+    try {
+      final localPublicKey = await KeyManagementService.instance.getPublicKey();
+
+      if (!mounted || !connectedAddresses.contains(address)) {
+        return;
+      }
+
+      final keys = <String, String>{
+        ...publicKeysByDeviceId,
+        localDeviceId: localPublicKey,
+      };
+
+      final packet = {
+        'type': 'public_keys',
+        'deviceId': localDeviceId,
+        'keys': keys,
+      };
+
+      final success = await sendPacketToDevice(address, jsonEncode(packet));
+
+      if (success) {
+        debugPrint('Public keys sent to $address: ${keys.length}');
+      }
+    } catch (e) {
+      debugPrint('Public keys sending error: $e');
+    }
+  }
+
+  Future<void> broadcastPublicKeys({String? excludeAddress}) async {
+    final addresses = List<String>.from(connectedAddresses);
+
+    for (final address in addresses) {
+      if (!mounted) return;
+
+      if (address == excludeAddress) {
+        continue;
+      }
+
+      if (peerIdsByAddress[address] == null) {
+        continue;
+      }
+
+      await sendPublicKeys(address);
+    }
+  }
+
+  Future<void> handleIncomingPublicKeys(
+    Map<String, dynamic> data,
+    String senderAddress,
+  ) async {
+    if (!mounted ||
+        localDeviceId.isEmpty ||
+        !connectedAddresses.contains(senderAddress)) {
+      return;
+    }
+
+    final peerId = peerIdsByAddress[senderAddress];
+
+    if (peerId == null || data['deviceId'] != peerId) {
+      debugPrint('Public keys rejected: unknown peer');
+      return;
+    }
+
+    final receivedKeys = data['keys'];
+
+    if (receivedKeys is! Map<String, dynamic>) {
+      return;
+    }
+
+    if (receivedKeys.length > 1000) {
+      debugPrint('Public keys packet is too large');
+      return;
+    }
+
+    bool keysChanged = false;
+
+    for (final entry in receivedKeys.entries) {
+      if (!mounted) return;
+
+      final deviceId = entry.key;
+
+      if (deviceId == localDeviceId) {
+        continue;
+      }
+
+      final alreadyKnown = publicKeysByDeviceId.containsKey(deviceId);
+
+      final accepted = await rememberPeerPublicKey(deviceId, entry.value);
+
+      if (accepted && !alreadyKnown) {
+        keysChanged = true;
+      }
+    }
+
+    if (keysChanged && mounted) {
+      debugPrint(
+        'Public keys updated: '
+        '${publicKeysByDeviceId.length}',
+      );
+
+      await broadcastPublicKeys(excludeAddress: senderAddress);
+    }
+  }
+
   Future<void> sendAck(String messageId, String senderAddress) async {
     if (!connectedAddresses.contains(senderAddress) || localDeviceId.isEmpty) {
       return;
@@ -682,6 +794,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
       final packetType = data['type'];
 
+      if (packetType == 'public_keys') {
+        await handleIncomingPublicKeys(data, senderAddress);
+
+        return;
+      }
+
       if (packetType == 'delivery_ack' || packetType == 'read_ack') {
         handleIncomingReceipt(data, senderAddress);
         return;
@@ -801,6 +919,8 @@ class _HomeScreenState extends State<HomeScreen> {
           broadcastRoutes();
 
           unawaited(forwardPendingReceipts());
+
+          unawaited(broadcastPublicKeys());
         }
 
         return;
