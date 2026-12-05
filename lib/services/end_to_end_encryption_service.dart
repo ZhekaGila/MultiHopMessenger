@@ -10,7 +10,8 @@ class EndToEndEncryptionService {
   static final EndToEndEncryptionService instance =
       EndToEndEncryptionService._();
 
-  static const String encryptionVersion = Message.e2eeEncryptionVersion;
+  static const String encryptionVersion =
+      Message.authenticatedE2eeEncryptionVersion;
 
   final DatabaseHelper _database = DatabaseHelper.instance;
 
@@ -22,6 +23,8 @@ class EndToEndEncryptionService {
     required String plaintext,
     required String localDeviceId,
     required String receiverId,
+    required String messageId,
+    required DateTime createdAt,
   }) async {
     if (localDeviceId.isEmpty ||
         receiverId.isEmpty ||
@@ -43,7 +46,18 @@ class EndToEndEncryptionService {
       receiverId: receiverId,
     );
 
-    final encrypted = await _encryption.encrypt(plaintext, messageKey);
+    final aad = Message.authenticatedData(
+      id: messageId,
+      senderId: localDeviceId,
+      receiverId: receiverId,
+      createdAt: createdAt,
+    );
+
+    final encrypted = await _encryption.encrypt(
+      plaintext,
+      messageKey,
+      associatedData: aad,
+    );
 
     return {...encrypted, 'version': encryptionVersion};
   }
@@ -52,6 +66,8 @@ class EndToEndEncryptionService {
     required Map<String, String> encrypted,
     required String senderId,
     required String localDeviceId,
+    required String messageId,
+    required DateTime createdAt,
   }) async {
     if (senderId.isEmpty ||
         localDeviceId.isEmpty ||
@@ -59,7 +75,9 @@ class EndToEndEncryptionService {
       throw ArgumentError('Invalid message participants');
     }
 
-    if (encrypted['version'] != encryptionVersion) {
+    final version = encrypted['version'];
+    if (version != encryptionVersion &&
+        version != Message.e2eeEncryptionVersion) {
       throw StateError('Unsupported encryption version');
     }
 
@@ -77,6 +95,22 @@ class EndToEndEncryptionService {
       receiverId: localDeviceId,
     );
 
-    return _encryption.decrypt(encrypted, messageKey);
+    if (version == Message.e2eeEncryptionVersion) {
+      // Compatibility path for messages created before metadata AAD was added.
+      return _encryption.decrypt(encrypted, messageKey);
+    }
+
+    final aad = Message.authenticatedData(
+      id: messageId,
+      senderId: senderId,
+      receiverId: localDeviceId,
+      createdAt: createdAt,
+    );
+
+    return _encryption.decrypt(
+      encrypted,
+      messageKey,
+      associatedData: aad,
+    );
   }
 }

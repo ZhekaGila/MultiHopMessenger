@@ -74,11 +74,17 @@ The following distinction is important for the first pre-defense: **implemented 
 | General multi-hop forwarding through arbitrary available relays | **Not yet verified / incomplete** | Current forwarding is primarily destination-ID driven |
 | Epidemic forwarding | **Planned for research comparison** | No complete policy implementation confirmed in this snapshot |
 | Binary Spray-and-Wait forwarding | **Planned for research comparison** | No copy-token algorithm confirmed in this snapshot |
-| Complete delivery acknowledgments, TTL expiry, automatic retry | **Planned / incomplete** | To be designed and tested |
+| Message status updates | **Partially implemented** | Hop ACK plus end-recipient delivery/read receipts update `pending → forwarded → delivered → read`; TTL expiry and robust automatic retry remain incomplete |
 | Structured experimental event logs and metric export | **Planned** | Needed for reproducible evaluation |
-| End-to-end message encryption | **Not implemented / not claimed** | Do not use real private conversations for tests |
+| End-to-end message encryption | **Implemented in source code; device-level validation still required** | X25519 + HKDF-SHA256 + AES-256-GCM; relays forward ciphertext and cannot decrypt message bodies |
 
 The development team has reported preliminary Bluetooth connectivity success. The source-code review alone does **not** establish repeatable end-to-end or multi-hop performance measurements.
+
+### E2EE message flow
+
+When built with `--dart-define=ENABLE_E2EE=true`, new messages use X25519 shared-secret derivation, HKDF-SHA256, and AES-256-GCM. The AES-GCM AAD binds the ciphertext to the protocol version, message ID, sender ID, receiver ID, and UTC creation time. Relays may update `hopCount`; it is intentionally outside the authenticated metadata. Receivers continue to accept the previous E2EE v1 payloads (without AAD) and the legacy demo-key format when E2EE is disabled. Unknown encryption versions and failed authentication are rejected before saving a received message or creating its delivery receipt.
+
+Delivery and read receipts continue to drive message status transitions (`pending`, `forwarded`, `delivered`, `read`). Receipt packets are not encrypted by this message-body E2EE layer.
 
 ## 6. Repository structure
 
