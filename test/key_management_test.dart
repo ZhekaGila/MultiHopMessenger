@@ -4,7 +4,7 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import '../lib/services/key_management_service.dart';
+import 'package:multihop_messenger/services/key_management_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
