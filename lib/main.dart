@@ -14,6 +14,7 @@ import 'services/message_service.dart';
 import 'services/network_logger.dart';
 import 'services/encryption_service.dart';
 import 'services/key_management_service.dart';
+import 'services/end_to_end_encryption_service.dart';
 import 'services/key_verification_service.dart';
 
 import 'package:flutter/foundation.dart';

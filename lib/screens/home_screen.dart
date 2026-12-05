@@ -80,6 +80,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   static const int maxHopCount = 5;
 
+  final endToEndEncryptionService = EndToEndEncryptionService.instance;
+
+  static const bool enableE2ee = bool.fromEnvironment(
+    'ENABLE_E2EE',
+    defaultValue: false,
+  );
+
   bool get isConnected => connectedAddresses.isNotEmpty;
 
   @override
@@ -554,27 +561,56 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<String> decryptIncomingMessage(Message message) async {
+    if (message.receiverId != localDeviceId) {
+      throw StateError('Cannot decrypt a message for another device');
+    }
+
+    final payload = message.encryptedPayload;
+
+    if (payload == null || payload.isEmpty) {
+      throw const FormatException('Missing encrypted payload');
+    }
+
+    final decoded = jsonDecode(payload);
+
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Invalid encrypted message');
+    }
+
+    final encrypted = <String, String>{};
+
+    for (final entry in decoded.entries) {
+      final value = entry.value;
+
+      if (value is! String) {
+        throw const FormatException('Invalid encrypted payload field');
+      }
+
+      encrypted[entry.key] = value;
+    }
+
+    if (message.isEndToEndEncrypted) {
+      return endToEndEncryptionService.decryptFromPeer(
+        encrypted: encrypted,
+        senderId: message.senderId,
+        localDeviceId: localDeviceId,
+      );
+    }
+
+    if (message.usesLegacyEncryption && !enableE2ee) {
+      return encryptionService.decrypt(encrypted, encryptionService.demoKey);
+    }
+
+    throw StateError('Unsupported or insecure encryption version');
+  }
+
   Future<void> saveReceivedJsonMessage(
     Message message,
     String senderAddress,
   ) async {
     try {
-      final payload = message.encryptedPayload;
-
-      if (payload == null || payload.isEmpty) {
-        throw const FormatException('Missing encrypted payload');
-      }
-
-      final encryptedData = jsonDecode(payload);
-
-      if (encryptedData is! Map<String, dynamic>) {
-        throw const FormatException('Invalid encrypted message');
-      }
-
-      final decryptedText = await encryptionService.decrypt(
-        encryptedData.map((key, value) => MapEntry(key, value.toString())),
-        encryptionService.demoKey,
-      );
+      final decryptedText = await decryptIncomingMessage(message);
 
       final isChatVisible =
           selectedTab == 0 && selectedPeerId == message.senderId;
@@ -669,6 +705,11 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       final isOriginalSender = message.senderId == localDeviceId;
+
+      if (enableE2ee && isOriginalSender && !message.isEndToEndEncrypted) {
+        debugPrint('Skipping legacy outgoing message: ${message.id}');
+        continue;
+      }
 
       final nextHopCount = isOriginalSender
           ? message.hopCount
@@ -1016,6 +1057,33 @@ class _HomeScreenState extends State<HomeScreen> {
         if (updatedMessage == null) {
           debugPrint('Final receipt rejected: ${receipt.id}');
           return;
+        }
+
+        if (mounted) {
+          final index = conversationMessages.indexWhere(
+            (item) => item.id == updatedMessage.id,
+          );
+
+          if (index != -1) {
+            const statusRanks = {
+              'pending': 0,
+              'forwarded': 1,
+              'delivered': 2,
+              'read': 3,
+            };
+
+            final currentRank =
+                statusRanks[conversationMessages[index].status] ?? -1;
+
+            final updatedRank = statusRanks[updatedMessage.status] ?? -1;
+
+            if (updatedRank > currentRank) {
+              setState(() {
+                conversationMessages[index] = conversationMessages[index]
+                    .copyWith(status: updatedMessage.status);
+              });
+            }
+          }
         }
 
         debugPrint(
@@ -1643,6 +1711,28 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<String> encryptOutgoingMessage({
+    required String text,
+    required String receiverId,
+  }) async {
+    if (enableE2ee) {
+      final encrypted = await endToEndEncryptionService.encryptForPeer(
+        plaintext: text,
+        localDeviceId: localDeviceId,
+        receiverId: receiverId,
+      );
+
+      return jsonEncode(encrypted);
+    }
+
+    final encrypted = await encryptionService.encrypt(
+      text,
+      encryptionService.demoKey,
+    );
+
+    return jsonEncode(encrypted);
+  }
+
   Future<void> sendConversationMessage() async {
     final peerId = selectedPeerId;
     final text = messageController.text.trim();
@@ -1656,12 +1746,10 @@ class _HomeScreenState extends State<HomeScreen> {
     });
 
     try {
-      final encrypted = await encryptionService.encrypt(
-        text,
-        encryptionService.demoKey,
+      final encryptedPayload = await encryptOutgoingMessage(
+        text: text,
+        receiverId: peerId,
       );
-
-      final encryptedPayload = jsonEncode(encrypted);
 
       final message = Message.create(
         senderId: localDeviceId,
