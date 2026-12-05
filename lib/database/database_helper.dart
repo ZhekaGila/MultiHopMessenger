@@ -66,7 +66,10 @@ class DatabaseHelper {
       CREATE TABLE device_public_keys (
         device_id TEXT PRIMARY KEY,
         public_key TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        is_verified INTEGER NOT NULL DEFAULT 0
+          CHECK (is_verified IN (0, 1)),
+        verified_at TEXT
       )
     ''');
   }
@@ -79,7 +82,7 @@ class DatabaseHelper {
 
     _database = await openDatabase(
       path,
-      version: 6,
+      version: 7,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE messages (
@@ -131,6 +134,18 @@ class DatabaseHelper {
         }
         if (oldVersion < 6) {
           await _createDevicePublicKeysTable(db);
+        }
+        if (oldVersion == 6) {
+          await db.execute('''
+            ALTER TABLE device_public_keys
+            ADD COLUMN is_verified INTEGER NOT NULL DEFAULT 0
+              CHECK (is_verified IN (0, 1))
+          ''');
+
+          await db.execute('''
+            ALTER TABLE device_public_keys
+            ADD COLUMN verified_at TEXT
+          ''');
         }
       },
     );
@@ -191,6 +206,75 @@ class DatabaseHelper {
       for (final row in rows)
         row['device_id'] as String: row['public_key'] as String,
     };
+  }
+
+  Future<bool> markDevicePublicKeyAsVerified({
+    required String deviceId,
+    required String expectedPublicKey,
+  }) async {
+    final db = await database;
+
+    return db.transaction((txn) async {
+      final updatedRows = await txn.update(
+        'device_public_keys',
+        {
+          'is_verified': 1,
+          'verified_at': DateTime.now().toUtc().toIso8601String(),
+        },
+        where: '''
+          device_id = ?
+          AND public_key = ?
+          AND is_verified = 0
+        ''',
+        whereArgs: [deviceId, expectedPublicKey],
+      );
+
+      if (updatedRows == 1) {
+        return true;
+      }
+
+      final rows = await txn.query(
+        'device_public_keys',
+        where: '''
+          device_id = ?
+          AND public_key = ?
+          AND is_verified = 1
+        ''',
+        whereArgs: [deviceId, expectedPublicKey],
+        limit: 1,
+      );
+
+      return rows.isNotEmpty;
+    });
+  }
+
+  Future<String?> getVerifiedDevicePublicKey(String deviceId) async {
+    final db = await database;
+
+    final rows = await db.query(
+      'device_public_keys',
+      columns: ['public_key'],
+      where: 'device_id = ? AND is_verified = ?',
+      whereArgs: [deviceId, 1],
+      limit: 1,
+    );
+
+    if (rows.isEmpty) {
+      return null;
+    }
+
+    return rows.first['public_key'] as String;
+  }
+
+  Future<void> revokeDevicePublicKeyVerification(String deviceId) async {
+    final db = await database;
+
+    await db.update(
+      'device_public_keys',
+      {'is_verified': 0, 'verified_at': null},
+      where: 'device_id = ?',
+      whereArgs: [deviceId],
+    );
   }
 
   Future<bool> insertMessage(Message message) async {
