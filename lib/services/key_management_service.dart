@@ -110,4 +110,50 @@ class KeyManagementService {
 
     return _hkdf.deriveKey(secretKey: sharedSecret, nonce: salt, info: info);
   }
+
+  Future<String> getPublicKeyFingerprint({
+    required String deviceId,
+    required String publicKey,
+  }) async {
+    if (deviceId.isEmpty) {
+      throw ArgumentError('Invalid device ID');
+    }
+
+    final keyBytes = base64Decode(publicKey);
+
+    if (keyBytes.length != 32 || keyBytes.every((byte) => byte == 0)) {
+      throw ArgumentError('Invalid X25519 public key');
+    }
+
+    final fingerprintData = utf8.encode(
+      jsonEncode([
+        'multihop-messenger',
+        'x25519-fingerprint',
+        1,
+        deviceId,
+        base64Encode(keyBytes),
+      ]),
+    );
+
+    final hash = await Sha256().hash(fingerprintData);
+
+    final hex = hash.bytes
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join()
+        .toUpperCase();
+
+    return List.generate(
+      hex.length ~/ 4,
+      (index) => hex.substring(index * 4, index * 4 + 4),
+    ).join(' ');
+  }
+
+  Future<String> getLocalFingerprint(String localDeviceId) async {
+    final publicKey = await getPublicKey();
+
+    return getPublicKeyFingerprint(
+      deviceId: localDeviceId,
+      publicKey: publicKey,
+    );
+  }
 }
