@@ -138,13 +138,77 @@ class DatabaseHelper {
   Future<bool> insertReceipt(Receipt receipt) async {
     final db = await database;
 
-    final rowId = await db.insert(
-      'receipts',
-      receipt.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.ignore,
-    );
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'receipts',
+        where: 'id = ?',
+        whereArgs: [receipt.id],
+        limit: 1,
+      );
 
-    return rowId != 0;
+      if (rows.isNotEmpty) {
+        final existing = Receipt.fromMap(rows.first);
+
+        if (existing.messageId != receipt.messageId ||
+            existing.type != receipt.type ||
+            existing.senderId != receipt.senderId ||
+            existing.receiverId != receipt.receiverId) {
+          throw StateError('Conflicting receipt ID: ${receipt.id}');
+        }
+
+        return false;
+      }
+
+      await txn.insert(
+        'receipts',
+        receipt.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.abort,
+      );
+
+      return true;
+    });
+  }
+
+  Future<bool> insertMessageWithReceipt(
+    Message message,
+    Receipt receipt,
+  ) async {
+    final db = await database;
+
+    return db.transaction((txn) async {
+      final existingMessages = await txn.query(
+        'messages',
+        where: 'id = ?',
+        whereArgs: [message.id],
+        limit: 1,
+      );
+
+      final isNewMessage = existingMessages.isEmpty;
+
+      if (isNewMessage) {
+        await txn.insert(
+          'messages',
+          message.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.abort,
+        );
+      } else {
+        final existing = Message.fromMap(existingMessages.first);
+
+        if (existing.senderId != message.senderId ||
+            existing.receiverId != message.receiverId ||
+            existing.encryptedPayload != message.encryptedPayload) {
+          throw StateError('Conflicting message ID: ${message.id}');
+        }
+      }
+
+      await txn.insert(
+        'receipts',
+        receipt.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+
+      return isNewMessage;
+    });
   }
 
   Future<Receipt?> getReceiptById(String receiptId) async {
@@ -190,6 +254,106 @@ class DatabaseHelper {
       where: 'id = ? AND status = ?',
       whereArgs: [receiptId, 'pending'],
     );
+  }
+
+  Future<Message?> processFinalReceipt(
+    Receipt receipt,
+    String localDeviceId,
+  ) async {
+    if (receipt.receiverId != localDeviceId) {
+      return null;
+    }
+
+    final targetRank = switch (receipt.type) {
+      'delivery_ack' => 2,
+      'read_ack' => 3,
+      _ => null,
+    };
+
+    if (targetRank == null) {
+      return null;
+    }
+
+    final newStatus = targetRank == 2 ? 'delivered' : 'read';
+
+    final db = await database;
+
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'messages',
+        where: 'id = ?',
+        whereArgs: [receipt.messageId],
+        limit: 1,
+      );
+
+      if (rows.isEmpty) {
+        return null;
+      }
+
+      final message = Message.fromMap(rows.first);
+
+      if (message.senderId != localDeviceId ||
+          message.senderId != receipt.receiverId ||
+          message.receiverId != receipt.senderId) {
+        return null;
+      }
+
+      const statusRanks = {
+        'pending': 0,
+        'forwarded': 1,
+        'delivered': 2,
+        'read': 3,
+      };
+
+      final currentRank = statusRanks[message.status];
+
+      if (currentRank == null) {
+        return null;
+      }
+
+      final existingReceipts = await txn.query(
+        'receipts',
+        where: 'id = ?',
+        whereArgs: [receipt.id],
+        limit: 1,
+      );
+
+      if (existingReceipts.isNotEmpty) {
+        final existing = Receipt.fromMap(existingReceipts.first);
+
+        if (existing.messageId != receipt.messageId ||
+            existing.type != receipt.type ||
+            existing.senderId != receipt.senderId ||
+            existing.receiverId != receipt.receiverId) {
+          throw StateError('Conflicting receipt ID: ${receipt.id}');
+        }
+
+        await txn.update(
+          'receipts',
+          {'status': 'delivered'},
+          where: 'id = ?',
+          whereArgs: [receipt.id],
+        );
+      } else {
+        await txn.insert('receipts', {
+          ...receipt.toMap(),
+          'status': 'delivered',
+        }, conflictAlgorithm: ConflictAlgorithm.abort);
+      }
+
+      if (targetRank > currentRank) {
+        await txn.update(
+          'messages',
+          {'status': newStatus},
+          where: 'id = ?',
+          whereArgs: [message.id],
+        );
+
+        return message.copyWith(status: newStatus);
+      }
+
+      return message;
+    });
   }
 
   Future<List<Message>> getAllMessages() async {

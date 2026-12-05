@@ -68,6 +68,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   final Map<String, String> peerIdsByAddress = {};
 
+  final Map<String, Set<String>> receiptAckExpectedPeers = {};
+
   final Map<String, RouteEntry> reachablePeers = {};
 
   static const int maxHopCount = 5;
@@ -224,6 +226,59 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> sendReceiptAck(String receiptId, String senderAddress) async {
+    final packet = {
+      'type': 'receipt_ack',
+      'receipt_id': receiptId,
+      'sender_id': localDeviceId,
+    };
+
+    final success = await sendPacketToDevice(senderAddress, jsonEncode(packet));
+
+    debugPrint(
+      'Receipt ACK $receiptId: '
+      '${success ? "sent" : "failed"}',
+    );
+  }
+
+  Future<void> handleReceiptAck(
+    Map<String, dynamic> data,
+    String senderAddress,
+  ) async {
+    try {
+      final receiptId = data['receipt_id'];
+      final senderId = data['sender_id'];
+
+      if (receiptId is! String ||
+          senderId is! String ||
+          receiptId.isEmpty ||
+          senderId.isEmpty) {
+        return;
+      }
+
+      if (!connectedAddresses.contains(senderAddress) ||
+          peerIdsByAddress[senderAddress] != senderId) {
+        debugPrint('Receipt ACK rejected: unknown peer');
+        return;
+      }
+
+      final expectedPeers = receiptAckExpectedPeers[receiptId];
+
+      if (expectedPeers == null || !expectedPeers.contains(senderId)) {
+        debugPrint('Receipt ACK rejected: unexpected sender');
+        return;
+      }
+
+      await DatabaseHelper.instance.updateReceiptStatus(receiptId, 'forwarded');
+
+      receiptAckExpectedPeers.remove(receiptId);
+
+      debugPrint('Receipt $receiptId acknowledged by $senderId');
+    } catch (e) {
+      debugPrint('Receipt ACK processing error: $e');
+    }
+  }
+
   Future<void> handleAck(
     String messageId,
     String senderDeviceId,
@@ -339,9 +394,20 @@ class _HomeScreenState extends State<HomeScreen> {
         isRead: isChatVisible,
       );
 
-      final inserted = await DatabaseHelper.instance.insertMessage(
-        savedMessage,
+      final deliveryReceipt = Receipt(
+        messageId: savedMessage.id,
+        type: 'delivery_ack',
+        senderId: savedMessage.receiverId,
+        receiverId: savedMessage.senderId,
+        createdAt: DateTime.now().toUtc(),
       );
+
+      final inserted = await DatabaseHelper.instance.insertMessageWithReceipt(
+        savedMessage,
+        deliveryReceipt,
+      );
+
+      debugPrint('Delivery receipt persisted: ${deliveryReceipt.id}');
 
       await sendAck(message.id, senderAddress);
 
@@ -452,6 +518,61 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> forwardReceiptsToPeer(String address) async {
+    if (!connectedAddresses.contains(address)) {
+      return;
+    }
+
+    final peerId = peerIdsByAddress[address];
+
+    if (peerId == null || peerId.isEmpty) {
+      return;
+    }
+
+    final pendingReceipts = await DatabaseHelper.instance.getPendingReceipts();
+
+    for (final receipt in pendingReceipts) {
+      if (!connectedAddresses.contains(address)) {
+        break;
+      }
+
+      if (receipt.receiverId == localDeviceId) {
+        continue;
+      }
+
+      final nextHopAddress = findNextHopAddress(receipt.receiverId);
+
+      if (nextHopAddress != address) {
+        continue;
+      }
+
+      final nextHopCount = receipt.hopCount + 1;
+
+      if (nextHopCount > maxHopCount) {
+        debugPrint('Receipt hop limit reached: ${receipt.id}');
+        continue;
+      }
+
+      final packet = receipt.toJson();
+
+      packet['hop_count'] = nextHopCount;
+
+      receiptAckExpectedPeers
+          .putIfAbsent(receipt.id, () => <String>{})
+          .add(peerId);
+
+      final success = await sendPacketToDevice(address, jsonEncode(packet));
+
+      if (success) {
+        debugPrint('Receipt ${receipt.id} transmitted to $peerId');
+      } else {
+        debugPrint('Failed to transmit receipt ${receipt.id}');
+
+        break;
+      }
+    }
+  }
+
   void handleIncomingPacket(String raw, String senderAddress) {
     try {
       final data = jsonDecode(raw);
@@ -461,6 +582,16 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       final packetType = data['type'];
+
+      if (packetType == 'delivery_ack' || packetType == 'read_ack') {
+        handleIncomingReceipt(data, senderAddress);
+        return;
+      }
+
+      if (packetType == 'receipt_ack') {
+        handleReceiptAck(data, senderAddress);
+        return;
+      }
 
       networkLogger.log(
         eventType: 'RECEIVE',
@@ -582,6 +713,80 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         status = 'Invalid packet: $e';
       });
+    }
+  }
+
+  Future<void> handleIncomingReceipt(
+    Map<String, dynamic> data,
+    String senderAddress,
+  ) async {
+    try {
+      final peerId = peerIdsByAddress[senderAddress];
+
+      if (localDeviceId.isEmpty ||
+          !connectedAddresses.contains(senderAddress) ||
+          peerId == null ||
+          peerId.isEmpty) {
+        debugPrint('Receipt rejected: unknown peer');
+        return;
+      }
+
+      final receipt = Receipt.fromJson(data);
+
+      if (receipt.type != 'delivery_ack' && receipt.type != 'read_ack') {
+        debugPrint('Receipt rejected: invalid type');
+        return;
+      }
+
+      if (data['id'] != receipt.id ||
+          receipt.messageId.isEmpty ||
+          receipt.senderId.isEmpty ||
+          receipt.receiverId.isEmpty ||
+          receipt.senderId == receipt.receiverId) {
+        debugPrint('Receipt rejected: invalid fields');
+        return;
+      }
+
+      if (receipt.hopCount < 1 || receipt.hopCount > maxHopCount) {
+        debugPrint('Receipt rejected: invalid hop count');
+        return;
+      }
+
+      if (receipt.senderId == localDeviceId) {
+        debugPrint('Receipt rejected: routing loop');
+        return;
+      }
+
+      if (receipt.receiverId == localDeviceId) {
+        final updatedMessage = await DatabaseHelper.instance
+            .processFinalReceipt(receipt, localDeviceId);
+
+        if (updatedMessage == null) {
+          debugPrint('Final receipt rejected: ${receipt.id}');
+          return;
+        }
+
+        debugPrint(
+          'Final receipt processed: ${receipt.id}, '
+          'message status: ${updatedMessage.status}',
+        );
+
+        await sendReceiptAck(receipt.id, senderAddress);
+
+        return;
+      }
+
+      final inserted = await DatabaseHelper.instance.insertReceipt(receipt);
+
+      if (inserted) {
+        debugPrint('Relay receipt saved: ${receipt.id}');
+      } else {
+        debugPrint('Duplicate receipt: ${receipt.id}');
+      }
+
+      await sendReceiptAck(receipt.id, senderAddress);
+    } catch (e) {
+      debugPrint('Receipt processing error: $e');
     }
   }
 
