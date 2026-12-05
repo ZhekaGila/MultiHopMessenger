@@ -70,6 +70,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   final Map<String, Set<String>> receiptAckExpectedPeers = {};
 
+  Timer? receiptRetryTimer;
+
+  bool forwardingReceipts = false;
+
   final Map<String, RouteEntry> reachablePeers = {};
 
   static const int maxHopCount = 5;
@@ -93,6 +97,10 @@ class _HomeScreenState extends State<HomeScreen> {
         });
       },
     );
+
+    receiptRetryTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      unawaited(forwardPendingReceipts());
+    });
   }
 
   Future<bool> sendPacketToDevice(String address, String packet) async {
@@ -411,6 +419,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
       await sendAck(message.id, senderAddress);
 
+      unawaited(forwardPendingReceipts());
+
       if (!inserted) {
         debugPrint('Duplicate message ignored: ${message.id}');
         return;
@@ -573,6 +583,37 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> forwardPendingReceipts() async {
+    if (!mounted ||
+        forwardingReceipts ||
+        localDeviceId.isEmpty ||
+        connectedAddresses.isEmpty) {
+      return;
+    }
+
+    forwardingReceipts = true;
+
+    try {
+      final addresses = List<String>.from(connectedAddresses);
+
+      for (final address in addresses) {
+        if (!mounted) {
+          break;
+        }
+
+        if (peerIdsByAddress[address] == null) {
+          continue;
+        }
+
+        await forwardReceiptsToPeer(address);
+      }
+    } catch (e) {
+      debugPrint('Receipt forwarding error: $e');
+    } finally {
+      forwardingReceipts = false;
+    }
+  }
+
   void handleIncomingPacket(String raw, String senderAddress) {
     try {
       final data = jsonDecode(raw);
@@ -665,6 +706,8 @@ class _HomeScreenState extends State<HomeScreen> {
           }
         }
 
+        unawaited(forwardPendingReceipts());
+
         return;
       }
 
@@ -682,6 +725,8 @@ class _HomeScreenState extends State<HomeScreen> {
           forwardMessagesToPeer(senderAddress);
 
           broadcastRoutes();
+
+          unawaited(forwardPendingReceipts());
         }
 
         return;
@@ -785,6 +830,8 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       await sendReceiptAck(receipt.id, senderAddress);
+
+      unawaited(forwardPendingReceipts());
     } catch (e) {
       debugPrint('Receipt processing error: $e');
     }
@@ -1259,6 +1306,8 @@ class _HomeScreenState extends State<HomeScreen> {
         peerId,
       );
 
+      unawaited(forwardPendingReceipts());
+
       if (!mounted) return;
 
       setState(() {
@@ -1437,6 +1486,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    receiptRetryTimer?.cancel();
     eventSubscription?.cancel();
     messageController.dispose();
     scrollController.dispose();

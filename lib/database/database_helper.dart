@@ -207,6 +207,22 @@ class DatabaseHelper {
         conflictAlgorithm: ConflictAlgorithm.ignore,
       );
 
+      if (isNewMessage && message.isRead) {
+        final readReceipt = Receipt(
+          messageId: message.id,
+          type: 'read_ack',
+          senderId: message.receiverId,
+          receiverId: message.senderId,
+          createdAt: DateTime.now().toUtc(),
+        );
+
+        await txn.insert(
+          'receipts',
+          readReceipt.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+
       return isNewMessage;
     });
   }
@@ -390,16 +406,43 @@ class DatabaseHelper {
   ) async {
     final db = await database;
 
-    await db.update(
-      'messages',
-      {'is_read': 1},
-      where: '''
-        sender_id = ?
-        AND receiver_id = ?
-        AND is_read = 0
-      ''',
-      whereArgs: [peerId, localDeviceId],
-    );
+    await db.transaction((txn) async {
+      final unreadRows = await txn.query(
+        'messages',
+        where: '''
+          sender_id = ?
+          AND receiver_id = ?
+          AND is_read = 0
+          AND status = ?
+        ''',
+        whereArgs: [peerId, localDeviceId, 'received'],
+      );
+
+      for (final row in unreadRows) {
+        final message = Message.fromMap(row);
+
+        final readReceipt = Receipt(
+          messageId: message.id,
+          type: 'read_ack',
+          senderId: localDeviceId,
+          receiverId: peerId,
+          createdAt: DateTime.now().toUtc(),
+        );
+
+        await txn.insert(
+          'receipts',
+          readReceipt.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+
+        await txn.update(
+          'messages',
+          {'is_read': 1},
+          where: 'id = ?',
+          whereArgs: [message.id],
+        );
+      }
+    });
   }
 
   Future<void> updateMessageStatus(String messageId, String status) async {
