@@ -13,6 +13,50 @@ class Message {
   final int hopCount;
   final bool isRead;
 
+  static const String legacyEncryptionVersion = 'legacy-demo-key';
+
+  static const String e2eeEncryptionVersion = 'x25519-hkdf-aes256gcm-v1';
+
+  String? get encryptionVersion {
+    final payload = encryptedPayload;
+
+    if (payload == null || payload.isEmpty) {
+      return null;
+    }
+
+    try {
+      final decoded = jsonDecode(payload);
+
+      if (decoded is! Map<String, dynamic>) {
+        return null;
+      }
+
+      if (decoded['ciphertext'] is! String ||
+          decoded['nonce'] is! String ||
+          decoded['mac'] is! String) {
+        return null;
+      }
+
+      if (!decoded.containsKey('version')) {
+        return legacyEncryptionVersion;
+      }
+
+      final version = decoded['version'];
+
+      if (version is! String || version.isEmpty) {
+        return null;
+      }
+
+      return version;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  bool get isEndToEndEncrypted => encryptionVersion == e2eeEncryptionVersion;
+
+  bool get usesLegacyEncryption => encryptionVersion == legacyEncryptionVersion;
+
   Message({
     required this.id,
     required this.senderId,
@@ -84,6 +128,14 @@ class Message {
         encrypted['nonce'] is! String ||
         encrypted['mac'] is! String) {
       throw const FormatException('Invalid encrypted payload');
+    }
+
+    if (encrypted.containsKey('version')) {
+      final version = encrypted['version'];
+
+      if (version is! String || version.isEmpty) {
+        throw const FormatException('Invalid encryption version');
+      }
     }
 
     return Message(

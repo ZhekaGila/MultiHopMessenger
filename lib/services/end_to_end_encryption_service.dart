@@ -1,3 +1,5 @@
+import '../models/message.dart';
+
 import '../database/database_helper.dart';
 import 'encryption_service.dart';
 import 'key_management_service.dart';
@@ -8,7 +10,7 @@ class EndToEndEncryptionService {
   static final EndToEndEncryptionService instance =
       EndToEndEncryptionService._();
 
-  static const String encryptionVersion = 'x25519-hkdf-aes256gcm-v1';
+  static const String encryptionVersion = Message.e2eeEncryptionVersion;
 
   final DatabaseHelper _database = DatabaseHelper.instance;
 
