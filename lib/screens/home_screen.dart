@@ -245,7 +245,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-    if (message.status == 'delivered') {
+    if (message.status == 'delivered' || message.status == 'read') {
       return;
     }
 
@@ -254,6 +254,16 @@ class _HomeScreenState extends State<HomeScreen> {
     final newStatus = isFinalRecipient ? 'delivered' : 'forwarded';
 
     await DatabaseHelper.instance.updateMessageStatus(messageId, newStatus);
+
+    final updatedMessage = await DatabaseHelper.instance.getMessageById(
+      messageId,
+    );
+
+    if (updatedMessage == null) {
+      return;
+    }
+
+    final actualStatus = updatedMessage.status;
 
     networkLogger.log(
       eventType: 'ACK',
@@ -266,21 +276,35 @@ class _HomeScreenState extends State<HomeScreen> {
           : 'Relay acknowledged message',
     );
 
-    debugPrint('Message $messageId: $newStatus');
+    debugPrint('Message $messageId: $actualStatus');
 
     if (!mounted) return;
 
-    // Update the message in the open conversation.
     final index = conversationMessages.indexWhere(
       (item) => item.id == messageId,
     );
 
     if (index != -1) {
-      setState(() {
-        conversationMessages[index] = conversationMessages[index].copyWith(
-          status: newStatus,
-        );
-      });
+      const statusRanks = {
+        'pending': 0,
+        'forwarded': 1,
+        'delivered': 2,
+        'read': 3,
+      };
+
+      final currentRank = statusRanks[conversationMessages[index].status];
+
+      final actualRank = statusRanks[actualStatus];
+
+      if (currentRank != null &&
+          actualRank != null &&
+          actualRank > currentRank) {
+        setState(() {
+          conversationMessages[index] = conversationMessages[index].copyWith(
+            status: actualStatus,
+          );
+        });
+      }
     }
   }
 

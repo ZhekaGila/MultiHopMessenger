@@ -3,6 +3,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../models/network_log.dart';
 import '../models/message.dart';
+import '../models/receipt.dart';
 
 class DatabaseHelper {
   DatabaseHelper._();
@@ -35,6 +36,31 @@ class DatabaseHelper {
     ''');
   }
 
+  static Future<void> _createReceiptsTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE receipts (
+        id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        receiver_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        hop_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending'
+      )
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_receipts_status
+      ON receipts(status)
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_receipts_message_id
+      ON receipts(message_id)
+    ''');
+  }
+
   Future<Database> get database async {
     if (_database != null) return _database!;
 
@@ -43,7 +69,7 @@ class DatabaseHelper {
 
     _database = await openDatabase(
       path,
-      version: 4,
+      version: 5,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE messages (
@@ -70,6 +96,7 @@ class DatabaseHelper {
         ''');
 
         await _createNetworkLogsTable(db);
+        await _createReceiptsTable(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -88,6 +115,9 @@ class DatabaseHelper {
             ADD COLUMN is_read INTEGER NOT NULL DEFAULT 1
           ''');
         }
+        if (oldVersion < 5) {
+          await _createReceiptsTable(db);
+        }
       },
     );
 
@@ -103,6 +133,63 @@ class DatabaseHelper {
     );
 
     return rowId != 0;
+  }
+
+  Future<bool> insertReceipt(Receipt receipt) async {
+    final db = await database;
+
+    final rowId = await db.insert(
+      'receipts',
+      receipt.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+
+    return rowId != 0;
+  }
+
+  Future<Receipt?> getReceiptById(String receiptId) async {
+    final db = await database;
+
+    final rows = await db.query(
+      'receipts',
+      where: 'id = ?',
+      whereArgs: [receiptId],
+      limit: 1,
+    );
+
+    if (rows.isEmpty) {
+      return null;
+    }
+
+    return Receipt.fromMap(rows.first);
+  }
+
+  Future<List<Receipt>> getPendingReceipts() async {
+    final db = await database;
+
+    final rows = await db.query(
+      'receipts',
+      where: 'status = ?',
+      whereArgs: ['pending'],
+      orderBy: 'created_at ASC',
+    );
+
+    return rows.map(Receipt.fromMap).toList();
+  }
+
+  Future<void> updateReceiptStatus(String receiptId, String status) async {
+    if (status != 'forwarded' && status != 'delivered') {
+      throw ArgumentError('Invalid receipt status: $status');
+    }
+
+    final db = await database;
+
+    await db.update(
+      'receipts',
+      {'status': status},
+      where: 'id = ? AND status = ?',
+      whereArgs: [receiptId, 'pending'],
+    );
   }
 
   Future<List<Message>> getAllMessages() async {
@@ -152,12 +239,37 @@ class DatabaseHelper {
   }
 
   Future<void> updateMessageStatus(String messageId, String status) async {
+    const statusRanks = {
+      'pending': 0,
+      'forwarded': 1,
+      'delivered': 2,
+      'read': 3,
+    };
+
+    final newRank = statusRanks[status];
+
+    if (newRank == null) {
+      throw ArgumentError('Invalid message status: $status');
+    }
+
     final db = await database;
+
     await db.update(
       'messages',
       {'status': status},
-      where: 'id = ?',
-      whereArgs: [messageId],
+      where: '''
+        id = ?
+        AND (
+          CASE status
+            WHEN 'pending' THEN 0
+            WHEN 'forwarded' THEN 1
+            WHEN 'delivered' THEN 2
+            WHEN 'read' THEN 3
+            ELSE 999
+          END
+        ) < ?
+      ''',
+      whereArgs: [messageId, newRank],
     );
   }
 
