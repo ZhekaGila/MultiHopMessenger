@@ -12,10 +12,18 @@ class Message {
   final String status;
   final int hopCount;
   final bool isRead;
+  final int retryCount;
+  final DateTime? lastAttemptAt;
+  final DateTime expiresAt;
+
+  static const Duration defaultTtl = Duration(hours: 24);
 
   static const String legacyEncryptionVersion = 'legacy-demo-key';
 
   static const String e2eeEncryptionVersion = 'x25519-hkdf-aes256gcm-v1';
+
+  static const String authenticatedE2eeEncryptionVersion =
+      'x25519-hkdf-aes256gcm-aad-v2';
 
   String? get encryptionVersion {
     final payload = encryptedPayload;
@@ -53,7 +61,34 @@ class Message {
     }
   }
 
-  bool get isEndToEndEncrypted => encryptionVersion == e2eeEncryptionVersion;
+  bool get isEndToEndEncrypted =>
+      encryptionVersion == e2eeEncryptionVersion ||
+      encryptionVersion == authenticatedE2eeEncryptionVersion;
+
+  bool get hasAuthenticatedMetadata =>
+      encryptionVersion == authenticatedE2eeEncryptionVersion;
+
+  static List<int> authenticatedData({
+    required String id,
+    required String senderId,
+    required String receiverId,
+    required DateTime createdAt,
+  }) {
+    if (id.isEmpty || senderId.isEmpty || receiverId.isEmpty) {
+      throw ArgumentError('Message metadata must not be empty');
+    }
+
+    return utf8.encode(
+      jsonEncode([
+        'multihop-messenger',
+        authenticatedE2eeEncryptionVersion,
+        id,
+        senderId,
+        receiverId,
+        createdAt.toUtc().toIso8601String(),
+      ]),
+    );
+  }
 
   bool get usesLegacyEncryption => encryptionVersion == legacyEncryptionVersion;
 
@@ -67,7 +102,10 @@ class Message {
     required this.status,
     required this.hopCount,
     this.isRead = true,
-  });
+    this.retryCount = 0,
+    this.lastAttemptAt,
+    DateTime? expiresAt,
+  }) : expiresAt = expiresAt ?? createdAt.toUtc().add(Message.defaultTtl);
 
   factory Message.create({
     required String senderId,
@@ -161,6 +199,9 @@ class Message {
       'status': status,
       'hop_count': hopCount,
       'is_read': isRead ? 1 : 0,
+      'retry_count': retryCount,
+      'last_attempt_at': lastAttemptAt?.toUtc().toIso8601String(),
+      'expires_at': expiresAt.toUtc().toIso8601String(),
     };
   }
 
@@ -175,6 +216,13 @@ class Message {
       status: map['status'] as String,
       hopCount: map['hop_count'] as int,
       isRead: (map['is_read'] as int? ?? 1) == 1,
+      retryCount: map['retry_count'] as int? ?? 0,
+      lastAttemptAt: map['last_attempt_at'] == null
+          ? null
+          : DateTime.parse(map['last_attempt_at'] as String),
+      expiresAt: map['expires_at'] == null
+          ? DateTime.parse(map['created_at'] as String).toUtc().add(defaultTtl)
+          : DateTime.parse(map['expires_at'] as String),
     );
   }
 
@@ -184,6 +232,9 @@ class Message {
     String? status,
     int? hopCount,
     bool? isRead,
+    int? retryCount,
+    DateTime? lastAttemptAt,
+    DateTime? expiresAt,
   }) {
     return Message(
       id: id,
@@ -195,6 +246,22 @@ class Message {
       status: status ?? this.status,
       hopCount: hopCount ?? this.hopCount,
       isRead: isRead ?? this.isRead,
+      retryCount: retryCount ?? this.retryCount,
+      lastAttemptAt: lastAttemptAt ?? this.lastAttemptAt,
+      expiresAt: expiresAt ?? this.expiresAt,
     );
+  }
+
+  Duration get retryDelay {
+    final exponent = (retryCount - 1).clamp(0, 6).toInt();
+    final seconds = (5 * (1 << exponent)).clamp(5, 300).toInt();
+    return Duration(seconds: seconds);
+  }
+
+  bool isRetryDue(DateTime now) {
+    final lastAttempt = lastAttemptAt;
+    return retryCount == 0 ||
+        lastAttempt == null ||
+        now.toUtc().difference(lastAttempt.toUtc()) >= retryDelay;
   }
 }

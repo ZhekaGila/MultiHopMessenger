@@ -11,6 +11,52 @@ class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._();
   static Database? _database;
 
+  Future<void> _upsertAuthenticatedReceipt(
+    DatabaseExecutor executor,
+    Receipt receipt, {
+    required String status,
+  }) async {
+    if (!receipt.isAuthenticated) {
+      throw StateError('Cannot persist an unauthenticated receipt');
+    }
+
+    final rows = await executor.query(
+      'receipts',
+      where: 'id = ?',
+      whereArgs: [receipt.id],
+      limit: 1,
+    );
+
+    if (rows.isEmpty) {
+      await executor.insert('receipts', {
+        ...receipt.toMap(),
+        'status': status,
+      }, conflictAlgorithm: ConflictAlgorithm.abort);
+      return;
+    }
+
+    final existing = Receipt.fromMap(rows.first);
+    if (!existing.isAuthenticated || existing.status == 'discarded') {
+      await executor.update(
+        'receipts',
+        {...receipt.toMap(), 'status': status},
+        where: 'id = ?',
+        whereArgs: [receipt.id],
+      );
+      return;
+    }
+
+    if (existing.messageId != receipt.messageId ||
+        existing.type != receipt.type ||
+        existing.senderId != receipt.senderId ||
+        existing.receiverId != receipt.receiverId ||
+        existing.createdAt.toUtc() != receipt.createdAt.toUtc() ||
+        existing.authVersion != receipt.authVersion ||
+        existing.authMac != receipt.authMac) {
+      throw StateError('Conflicting receipt ID: ${receipt.id}');
+    }
+  }
+
   static Future<void> _createNetworkLogsTable(Database db) async {
     await db.execute('''
       CREATE TABLE network_logs (
@@ -46,7 +92,9 @@ class DatabaseHelper {
         receiver_id TEXT NOT NULL,
         created_at TEXT NOT NULL,
         hop_count INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL DEFAULT 'pending'
+        status TEXT NOT NULL DEFAULT 'pending',
+        auth_version TEXT,
+        auth_mac TEXT
       )
     ''');
 
@@ -82,7 +130,7 @@ class DatabaseHelper {
 
     _database = await openDatabase(
       path,
-      version: 7,
+      version: 8,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE messages (
@@ -94,7 +142,10 @@ class DatabaseHelper {
             is_read INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             status TEXT NOT NULL,
-            hop_count INTEGER NOT NULL DEFAULT 0
+            hop_count INTEGER NOT NULL DEFAULT 0,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at TEXT,
+            expires_at TEXT NOT NULL
           )
         ''');
 
@@ -145,6 +196,48 @@ class DatabaseHelper {
           await db.execute('''
             ALTER TABLE device_public_keys
             ADD COLUMN verified_at TEXT
+          ''');
+        }
+
+        if (oldVersion < 8) {
+          await db.execute('''
+            ALTER TABLE messages
+            ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0
+          ''');
+          await db.execute('''
+            ALTER TABLE messages
+            ADD COLUMN last_attempt_at TEXT
+          ''');
+          await db.execute('''
+            ALTER TABLE messages
+            ADD COLUMN expires_at TEXT
+          ''');
+          await db.execute('''
+            UPDATE messages
+            SET expires_at = strftime(
+              '%Y-%m-%dT%H:%M:%fZ', created_at, '+24 hours'
+            )
+            WHERE expires_at IS NULL
+          ''');
+          await db.execute('''
+            UPDATE messages
+            SET status = 'pending', retry_count = 0, last_attempt_at = NULL
+            WHERE status = 'forwarded'
+          ''');
+
+          if (oldVersion >= 5) {
+            await db.execute('''
+              ALTER TABLE receipts ADD COLUMN auth_version TEXT
+            ''');
+            await db.execute('''
+              ALTER TABLE receipts ADD COLUMN auth_mac TEXT
+            ''');
+          }
+
+          await db.execute('''
+            UPDATE receipts
+            SET status = 'discarded'
+            WHERE status = 'pending' AND auth_mac IS NULL
           ''');
         }
       },
@@ -289,36 +382,23 @@ class DatabaseHelper {
   }
 
   Future<bool> insertReceipt(Receipt receipt) async {
+    if (!receipt.isAuthenticated) {
+      throw StateError('Cannot persist an unauthenticated receipt');
+    }
+
     final db = await database;
 
     return db.transaction((txn) async {
-      final rows = await txn.query(
+      final before = await txn.query(
         'receipts',
         where: 'id = ?',
         whereArgs: [receipt.id],
         limit: 1,
       );
-
-      if (rows.isNotEmpty) {
-        final existing = Receipt.fromMap(rows.first);
-
-        if (existing.messageId != receipt.messageId ||
-            existing.type != receipt.type ||
-            existing.senderId != receipt.senderId ||
-            existing.receiverId != receipt.receiverId) {
-          throw StateError('Conflicting receipt ID: ${receipt.id}');
-        }
-
-        return false;
-      }
-
-      await txn.insert(
-        'receipts',
-        receipt.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.abort,
-      );
-
-      return true;
+      await _upsertAuthenticatedReceipt(txn, receipt, status: 'pending');
+      return before.isEmpty ||
+          Receipt.fromMap(before.first).status == 'discarded' ||
+          !Receipt.fromMap(before.first).isAuthenticated;
     });
   }
 
@@ -326,6 +406,12 @@ class DatabaseHelper {
     Message message,
     Receipt receipt,
   ) async {
+    if (!receipt.isAuthenticated ||
+        receipt.type != 'delivery_ack' ||
+        receipt.messageId != message.id) {
+      throw StateError('Invalid delivery receipt');
+    }
+
     final db = await database;
 
     return db.transaction((txn) async {
@@ -354,27 +440,7 @@ class DatabaseHelper {
         }
       }
 
-      await txn.insert(
-        'receipts',
-        receipt.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.ignore,
-      );
-
-      if (isNewMessage && message.isRead) {
-        final readReceipt = Receipt(
-          messageId: message.id,
-          type: 'read_ack',
-          senderId: message.receiverId,
-          receiverId: message.senderId,
-          createdAt: DateTime.now().toUtc(),
-        );
-
-        await txn.insert(
-          'receipts',
-          readReceipt.toMap(),
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
-      }
+      await _upsertAuthenticatedReceipt(txn, receipt, status: 'pending');
 
       return isNewMessage;
     });
@@ -467,6 +533,10 @@ class DatabaseHelper {
         return null;
       }
 
+      if (message.status == 'failed' || message.status == 'expired') {
+        return null;
+      }
+
       const statusRanks = {
         'pending': 0,
         'forwarded': 1,
@@ -490,24 +560,19 @@ class DatabaseHelper {
       if (existingReceipts.isNotEmpty) {
         final existing = Receipt.fromMap(existingReceipts.first);
 
-        if (existing.messageId != receipt.messageId ||
-            existing.type != receipt.type ||
-            existing.senderId != receipt.senderId ||
-            existing.receiverId != receipt.receiverId) {
-          throw StateError('Conflicting receipt ID: ${receipt.id}');
+        if (!existing.isAuthenticated || existing.status == 'discarded') {
+          await _upsertAuthenticatedReceipt(txn, receipt, status: 'delivered');
+        } else {
+          await _upsertAuthenticatedReceipt(txn, receipt, status: 'delivered');
+          await txn.update(
+            'receipts',
+            {'status': 'delivered'},
+            where: 'id = ?',
+            whereArgs: [receipt.id],
+          );
         }
-
-        await txn.update(
-          'receipts',
-          {'status': 'delivered'},
-          where: 'id = ?',
-          whereArgs: [receipt.id],
-        );
       } else {
-        await txn.insert('receipts', {
-          ...receipt.toMap(),
-          'status': 'delivered',
-        }, conflictAlgorithm: ConflictAlgorithm.abort);
+        await _upsertAuthenticatedReceipt(txn, receipt, status: 'delivered');
       }
 
       if (targetRank > currentRank) {
@@ -553,46 +618,64 @@ class DatabaseHelper {
     };
   }
 
-  Future<void> markConversationAsRead(
+  Future<List<Message>> getUnreadMessages(
     String localDeviceId,
     String peerId,
   ) async {
     final db = await database;
+    final rows = await db.query(
+      'messages',
+      where: '''
+        sender_id = ?
+        AND receiver_id = ?
+        AND is_read = 0
+        AND status = ?
+      ''',
+      whereArgs: [peerId, localDeviceId, 'received'],
+      orderBy: 'created_at ASC',
+    );
+    return rows.map(Message.fromMap).toList();
+  }
+
+  Future<void> markMessagesAsRead(
+    String localDeviceId,
+    String peerId,
+    List<String> messageIds,
+    List<Receipt> readReceipts,
+  ) async {
+    if (messageIds.isEmpty) return;
+    if (readReceipts.any(
+      (receipt) =>
+          !receipt.isAuthenticated ||
+          receipt.type != 'read_ack' ||
+          receipt.senderId != localDeviceId ||
+          receipt.receiverId != peerId,
+    )) {
+      throw StateError('Invalid read receipt');
+    }
+
+    final receiptsByMessageId = {
+      for (final receipt in readReceipts) receipt.messageId: receipt,
+    };
+    final db = await database;
 
     await db.transaction((txn) async {
-      final unreadRows = await txn.query(
-        'messages',
-        where: '''
-          sender_id = ?
-          AND receiver_id = ?
-          AND is_read = 0
-          AND status = ?
-        ''',
-        whereArgs: [peerId, localDeviceId, 'received'],
-      );
-
-      for (final row in unreadRows) {
-        final message = Message.fromMap(row);
-
-        final readReceipt = Receipt(
-          messageId: message.id,
-          type: 'read_ack',
-          senderId: localDeviceId,
-          receiverId: peerId,
-          createdAt: DateTime.now().toUtc(),
-        );
-
-        await txn.insert(
-          'receipts',
-          readReceipt.toMap(),
-          conflictAlgorithm: ConflictAlgorithm.ignore,
-        );
-
+      for (final messageId in messageIds) {
+        final readReceipt = receiptsByMessageId[messageId];
+        if (readReceipt != null) {
+          await _upsertAuthenticatedReceipt(
+            txn,
+            readReceipt,
+            status: 'pending',
+          );
+        }
         await txn.update(
           'messages',
           {'is_read': 1},
-          where: 'id = ?',
-          whereArgs: [message.id],
+          where: '''
+            id = ? AND sender_id = ? AND receiver_id = ? AND is_read = 0
+          ''',
+          whereArgs: [messageId, peerId, localDeviceId],
         );
       }
     });
@@ -642,6 +725,83 @@ class DatabaseHelper {
       orderBy: 'created_at ASC',
     );
     return rows.map(Message.fromMap).toList();
+  }
+
+  Future<List<Message>> getRetryableMessages(DateTime now) async {
+    final db = await database;
+    final rows = await db.query(
+      'messages',
+      where: 'status = ? AND expires_at > ?',
+      whereArgs: ['pending', now.toUtc().toIso8601String()],
+      orderBy: 'created_at ASC',
+    );
+    return rows.map(Message.fromMap).toList();
+  }
+
+  Future<bool> recordMessageAttempt(
+    String messageId,
+    DateTime attemptedAt,
+  ) async {
+    final db = await database;
+    final updatedRows = await db.rawUpdate(
+      '''
+      UPDATE messages
+      SET retry_count = retry_count + 1, last_attempt_at = ?
+      WHERE id = ? AND status = ?
+      ''',
+      [attemptedAt.toUtc().toIso8601String(), messageId, 'pending'],
+    );
+    return updatedRows == 1;
+  }
+
+  Future<void> expireOverdueMessages(DateTime now) async {
+    final db = await database;
+    await db.update(
+      'messages',
+      {'status': 'expired'},
+      where: 'status IN (?, ?) AND expires_at <= ?',
+      whereArgs: ['pending', 'forwarded', now.toUtc().toIso8601String()],
+    );
+  }
+
+  Future<List<Message>> getLegacyOutgoingMessages(String localDeviceId) async {
+    final db = await database;
+    final rows = await db.query(
+      'messages',
+      where: '''
+        sender_id = ?
+        AND status IN (?, ?)
+      ''',
+      whereArgs: [localDeviceId, 'pending', 'forwarded'],
+      orderBy: 'created_at ASC',
+    );
+    return rows
+        .map(Message.fromMap)
+        .where(
+          (message) =>
+              message.encryptedPayload == null || message.usesLegacyEncryption,
+        )
+        .toList();
+  }
+
+  Future<void> updateEncryptedPayload(String messageId, String payload) async {
+    final db = await database;
+    await db.update(
+      'messages',
+      {'encrypted_payload': payload},
+      where: 'id = ? AND status IN (?, ?)',
+      whereArgs: [messageId, 'pending', 'forwarded'],
+    );
+  }
+
+  Future<void> markMessageFailed(String messageId) async {
+    final db = await database;
+    await db.update(
+      'messages',
+      {'status': 'failed'},
+      where: 'id = ? AND status IN (?, ?)',
+      whereArgs: [messageId, 'pending', 'forwarded'],
+    );
   }
 
   Future<List<Message>> getMessagesForReceiver(String receiverId) async {

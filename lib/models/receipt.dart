@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 class Receipt {
   final String id;
   final String messageId;
@@ -7,6 +9,10 @@ class Receipt {
   final DateTime createdAt;
   final int hopCount;
   final String status;
+  final String? authVersion;
+  final String? authMac;
+
+  static const String authenticatedVersion = 'hmac-sha256-hkdf-v1';
 
   Receipt({
     required this.messageId,
@@ -16,7 +22,37 @@ class Receipt {
     required this.createdAt,
     this.hopCount = 0,
     this.status = 'pending',
+    this.authVersion,
+    this.authMac,
   }) : id = '$type:$messageId';
+
+  bool get isAuthenticated =>
+      authVersion == authenticatedVersion &&
+      authMac != null &&
+      authMac!.isNotEmpty;
+
+  List<int> authenticatedData() {
+    if (messageId.isEmpty ||
+        senderId.isEmpty ||
+        receiverId.isEmpty ||
+        senderId == receiverId ||
+        (type != 'delivery_ack' && type != 'read_ack')) {
+      throw ArgumentError('Invalid receipt fields');
+    }
+
+    return utf8.encode(
+      jsonEncode([
+        'multihop-messenger',
+        authenticatedVersion,
+        id,
+        messageId,
+        type,
+        senderId,
+        receiverId,
+        createdAt.toUtc().toIso8601String(),
+      ]),
+    );
+  }
 
   Map<String, dynamic> toJson() {
     return {
@@ -27,6 +63,8 @@ class Receipt {
       'receiver_id': receiverId,
       'created_at': createdAt.toIso8601String(),
       'hop_count': hopCount,
+      if (authVersion != null) 'auth_version': authVersion,
+      if (authMac != null) 'auth_mac': authMac,
     };
   }
 
@@ -38,6 +76,8 @@ class Receipt {
       receiverId: json['receiver_id'] as String,
       createdAt: DateTime.parse(json['created_at'] as String),
       hopCount: json['hop_count'] as int,
+      authVersion: json['auth_version'] as String?,
+      authMac: json['auth_mac'] as String?,
     );
   }
 
@@ -54,6 +94,27 @@ class Receipt {
       createdAt: DateTime.parse(map['created_at'] as String),
       hopCount: map['hop_count'] as int,
       status: map['status'] as String,
+      authVersion: map['auth_version'] as String?,
+      authMac: map['auth_mac'] as String?,
+    );
+  }
+
+  Receipt copyWith({
+    int? hopCount,
+    String? status,
+    String? authVersion,
+    String? authMac,
+  }) {
+    return Receipt(
+      messageId: messageId,
+      type: type,
+      senderId: senderId,
+      receiverId: receiverId,
+      createdAt: createdAt,
+      hopCount: hopCount ?? this.hopCount,
+      status: status ?? this.status,
+      authVersion: authVersion ?? this.authVersion,
+      authMac: authMac ?? this.authMac,
     );
   }
 }

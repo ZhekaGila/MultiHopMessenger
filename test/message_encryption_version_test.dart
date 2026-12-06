@@ -17,6 +17,13 @@ void main() {
     'version': Message.e2eeEncryptionVersion,
   });
 
+  final authenticatedE2eePayload = jsonEncode({
+    'ciphertext': 'test-ciphertext',
+    'nonce': 'test-nonce',
+    'mac': 'test-mac',
+    'version': Message.authenticatedE2eeEncryptionVersion,
+  });
+
   Message createMessage(String payload) {
     return Message.create(
       senderId: 'device-A',
@@ -37,6 +44,14 @@ void main() {
     final message = createMessage(e2eePayload);
 
     expect(message.isEndToEndEncrypted, isTrue);
+    expect(message.usesLegacyEncryption, isFalse);
+  });
+
+  test('AAD E2EE encryption version is recognized', () {
+    final message = createMessage(authenticatedE2eePayload);
+
+    expect(message.isEndToEndEncrypted, isTrue);
+    expect(message.hasAuthenticatedMetadata, isTrue);
     expect(message.usesLegacyEncryption, isFalse);
   });
 
@@ -84,6 +99,20 @@ void main() {
     expect(received.encryptedPayload, equals(original.encryptedPayload));
 
     expect(received.isEndToEndEncrypted, isTrue);
+  });
+
+  test('Relay preserves authenticated E2EE version and payload', () {
+    final original = createMessage(authenticatedE2eePayload);
+
+    final relayMessage = Message.fromWireJson(original.toWireJson());
+    final forwarded = relayMessage.copyWith(
+      hopCount: relayMessage.hopCount + 1,
+    );
+    final received = Message.fromWireJson(forwarded.toWireJson());
+
+    expect(received.hopCount, 1);
+    expect(received.encryptedPayload, original.encryptedPayload);
+    expect(received.hasAuthenticatedMetadata, isTrue);
   });
 
   test('Unknown version is not treated as legacy', () {

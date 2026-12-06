@@ -66,6 +66,72 @@ void main() {
     expect(bytesA, equals(bytesC));
   });
 
+  test('Receipt authentication key agrees at both endpoints', () async {
+    final keyA = await service.deriveReceiptAuthenticationKey(
+      remotePublicKey: publicKeyC,
+      senderId: 'device-C',
+      receiverId: 'device-A',
+    );
+
+    final publicKeyA = SimplePublicKey(
+      base64Decode(await service.getPublicKey()),
+      type: KeyPairType.x25519,
+    );
+    final sharedSecretC = await algorithm.sharedSecretKey(
+      keyPair: keyPairC,
+      remotePublicKey: publicKeyA,
+    );
+    final keyC = await hkdf.deriveKey(
+      secretKey: sharedSecretC,
+      nonce: utf8.encode('multihop-messenger-receipt-hkdf-v1'),
+      info: utf8.encode(
+        jsonEncode([
+          'multihop-messenger',
+          'receipt-authentication',
+          'hmac-sha256-hkdf-v1',
+          'device-C',
+          'device-A',
+        ]),
+      ),
+    );
+
+    expect(await keyA.extractBytes(), equals(await keyC.extractBytes()));
+  });
+
+  test('Control authentication key agrees at both endpoints', () async {
+    final keyA = await service.deriveControlAuthenticationKey(
+      remotePublicKey: publicKeyC,
+      purpose: 'hop-ack',
+      senderId: 'device-C',
+      receiverId: 'device-A',
+    );
+
+    final publicKeyA = SimplePublicKey(
+      base64Decode(await service.getPublicKey()),
+      type: KeyPairType.x25519,
+    );
+    final sharedSecretC = await algorithm.sharedSecretKey(
+      keyPair: keyPairC,
+      remotePublicKey: publicKeyA,
+    );
+    final keyC = await hkdf.deriveKey(
+      secretKey: sharedSecretC,
+      nonce: utf8.encode('multihop-messenger-control-hkdf-v1'),
+      info: utf8.encode(
+        jsonEncode([
+          'multihop-messenger',
+          'peer-control-authentication',
+          'hmac-sha256-hkdf-v1',
+          'hop-ack',
+          'device-C',
+          'device-A',
+        ]),
+      ),
+    );
+
+    expect(await keyA.extractBytes(), equals(await keyC.extractBytes()));
+  });
+
   test('Opposite directions use different keys', () async {
     final keyAC = await service.deriveMessageKey(
       remotePublicKey: publicKeyC,

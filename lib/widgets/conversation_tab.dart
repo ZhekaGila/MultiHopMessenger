@@ -60,6 +60,12 @@ extension _ConversationTabBuilder on _HomeScreenState {
                   ],
                 ),
               ),
+              IconButton(
+                tooltip: 'End-to-end encryption and key verification',
+                onPressed: () => showPeerSecurityDialog(peerId),
+                icon: const Icon(Icons.security_outlined),
+                color: meshBlue,
+              ),
             ],
           ),
         ),
@@ -153,7 +159,11 @@ extension _ConversationTabBuilder on _HomeScreenState {
                                   Tooltip(
                                     message: message.status,
                                     child: Icon(
-                                      message.status == 'delivered'
+                                      message.status == 'failed' ||
+                                              message.status == 'expired'
+                                          ? Icons.error_outline
+                                          : message.status == 'delivered' ||
+                                                message.status == 'read'
                                           ? Icons.done_all
                                           : message.status == 'forwarded'
                                           ? Icons.check
@@ -161,7 +171,11 @@ extension _ConversationTabBuilder on _HomeScreenState {
                                           ? Icons.check
                                           : Icons.access_time,
                                       size: 14,
-                                      color: meshBlueSoft,
+                                      color:
+                                          message.status == 'failed' ||
+                                              message.status == 'expired'
+                                          ? Colors.redAccent
+                                          : meshBlueSoft,
                                     ),
                                   ),
                                 ],
