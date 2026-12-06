@@ -23,9 +23,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final RoutingService routingService = RoutingService.instance;
-  final MessageService messageService = MessageService.instance;
   final NetworkLogger networkLogger = NetworkLogger.instance;
-  final EncryptionService encryptionService = EncryptionService.instance;
 
   final bluetoothService = BluetoothService.instance;
 
@@ -74,18 +72,21 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Timer? receiptRetryTimer;
 
+  Timer? messageRetryTimer;
+
   bool forwardingReceipts = false;
+
+  bool retryingMessages = false;
+
+  final Set<String> forwardingMessageIds = {};
+
+  final Set<String> migratingMessageIds = {};
 
   final Map<String, RouteEntry> reachablePeers = {};
 
   static const int maxHopCount = 5;
 
   final endToEndEncryptionService = EndToEndEncryptionService.instance;
-
-  static const bool enableE2ee = bool.fromEnvironment(
-    'ENABLE_E2EE',
-    defaultValue: false,
-  );
 
   bool get isConnected => connectedAddresses.isNotEmpty;
 
@@ -109,6 +110,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
     receiptRetryTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       unawaited(forwardPendingReceipts());
+    });
+    messageRetryTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      unawaited(retryPendingMessages());
     });
   }
 
@@ -403,14 +407,24 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> sendAck(String messageId, String senderAddress) async {
-    if (!connectedAddresses.contains(senderAddress) || localDeviceId.isEmpty) {
+    final peerId = peerIdsByAddress[senderAddress];
+    if (!connectedAddresses.contains(senderAddress) ||
+        localDeviceId.isEmpty ||
+        peerId == null) {
       return;
     }
 
-    final ackPacket = messageService.createAckPacket(
-      messageId: messageId,
-      deviceId: localDeviceId,
-    );
+    late final Map<String, dynamic> ackPacket;
+    try {
+      ackPacket = await ReceiptAuthenticationService.instance.createHopAck(
+        messageId: messageId,
+        senderId: localDeviceId,
+        receiverId: peerId,
+      );
+    } catch (error) {
+      debugPrint('ACK not sent: peer key is not verified ($error)');
+      return;
+    }
 
     final success = await sendPacketToDevice(
       senderAddress,
@@ -425,11 +439,20 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> sendReceiptAck(String receiptId, String senderAddress) async {
-    final packet = {
-      'type': 'receipt_ack',
-      'receipt_id': receiptId,
-      'sender_id': localDeviceId,
-    };
+    final peerId = peerIdsByAddress[senderAddress];
+    if (peerId == null || localDeviceId.isEmpty) return;
+
+    late final Map<String, dynamic> packet;
+    try {
+      packet = await ReceiptAuthenticationService.instance.createReceiptAck(
+        receiptId: receiptId,
+        senderId: localDeviceId,
+        receiverId: peerId,
+      );
+    } catch (error) {
+      debugPrint('Receipt ACK not sent: peer key is not verified ($error)');
+      return;
+    }
 
     final success = await sendPacketToDevice(senderAddress, jsonEncode(packet));
 
@@ -457,6 +480,17 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!connectedAddresses.contains(senderAddress) ||
           peerIdsByAddress[senderAddress] != senderId) {
         debugPrint('Receipt ACK rejected: unknown peer');
+        return;
+      }
+
+      final authenticated = await ReceiptAuthenticationService.instance
+          .verifyReceiptAck(
+            packet: data,
+            localDeviceId: localDeviceId,
+            peerId: senderId,
+          );
+      if (!authenticated) {
+        debugPrint('Receipt ACK rejected: authentication failed');
         return;
       }
 
@@ -502,9 +536,9 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-    final isFinalRecipient = message.receiverId == senderDeviceId;
-
-    final newStatus = isFinalRecipient ? 'delivered' : 'forwarded';
+    // A hop ACK only confirms that this adjacent device received the packet.
+    // Only an authenticated end-to-end receipt may mark it delivered.
+    const newStatus = 'forwarded';
 
     await DatabaseHelper.instance.updateMessageStatus(messageId, newStatus);
 
@@ -524,9 +558,7 @@ class _HomeScreenState extends State<HomeScreen> {
       messageId: messageId,
       peerId: senderDeviceId,
       hopCount: message.hopCount,
-      details: isFinalRecipient
-          ? 'Final recipient acknowledged message'
-          : 'Relay acknowledged message',
+      details: 'Next hop acknowledged message',
     );
 
     debugPrint('Message $messageId: $actualStatus');
@@ -600,10 +632,6 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     }
 
-    if (message.usesLegacyEncryption && !enableE2ee) {
-      return encryptionService.decrypt(encrypted, encryptionService.demoKey);
-    }
-
     throw StateError('Unsupported or insecure encryption version');
   }
 
@@ -617,19 +645,24 @@ class _HomeScreenState extends State<HomeScreen> {
       final isChatVisible =
           selectedTab == 0 && selectedPeerId == message.senderId;
 
-      final savedMessage = message.copyWith(
+      var savedMessage = message.copyWith(
         text: decryptedText,
         status: 'received',
-        isRead: isChatVisible,
+        isRead: false,
       );
 
-      final deliveryReceipt = Receipt(
+      final unsignedDeliveryReceipt = Receipt(
         messageId: savedMessage.id,
         type: 'delivery_ack',
         senderId: savedMessage.receiverId,
         receiverId: savedMessage.senderId,
         createdAt: DateTime.now().toUtc(),
       );
+      final deliveryReceipt = await ReceiptAuthenticationService.instance
+          .authenticate(
+            receipt: unsignedDeliveryReceipt,
+            localDeviceId: localDeviceId,
+          );
 
       final inserted = await DatabaseHelper.instance.insertMessageWithReceipt(
         savedMessage,
@@ -639,6 +672,11 @@ class _HomeScreenState extends State<HomeScreen> {
       debugPrint('Delivery receipt persisted: ${deliveryReceipt.id}');
 
       await sendAck(message.id, senderAddress);
+
+      if (isChatVisible) {
+        await markChatAsRead(savedMessage.senderId);
+        savedMessage = savedMessage.copyWith(isRead: true);
+      }
 
       unawaited(forwardPendingReceipts());
 
@@ -688,7 +726,12 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-    final pendingMessages = await DatabaseHelper.instance.getPendingMessages();
+    await migrateLegacyOutgoingMessages();
+
+    final now = DateTime.now().toUtc();
+    final pendingMessages = await DatabaseHelper.instance.getRetryableMessages(
+      now,
+    );
 
     for (final message in pendingMessages) {
       if (!connectedAddresses.contains(address)) {
@@ -708,10 +751,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
       final isOriginalSender = message.senderId == localDeviceId;
 
-      if (enableE2ee && isOriginalSender && !message.isEndToEndEncrypted) {
-        debugPrint('Skipping legacy outgoing message: ${message.id}');
+      if (!message.isEndToEndEncrypted) {
+        if (!isOriginalSender) {
+          await DatabaseHelper.instance.markMessageFailed(message.id);
+          debugPrint('Legacy relay message discarded: ${message.id}');
+        }
         continue;
       }
+
+      if (!message.isRetryDue(now)) continue;
 
       final nextHopCount = isOriginalSender
           ? message.hopCount
@@ -719,6 +767,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
       if (nextHopCount > maxHopCount) {
         debugPrint('Hop limit reached: ${message.id}');
+        await DatabaseHelper.instance.markMessageFailed(message.id);
         continue;
       }
 
@@ -728,29 +777,97 @@ class _HomeScreenState extends State<HomeScreen> {
         continue;
       }
 
-      final forwardedMessage = message.copyWith(hopCount: nextHopCount);
+      if (!forwardingMessageIds.add(message.id)) continue;
 
-      final success = await sendPacketToDevice(
-        address,
-        forwardedMessage.toWireJson(),
-      );
-
-      if (success) {
-        networkLogger.log(
-          eventType: isOriginalSender ? 'SEND' : 'FORWARD',
-          deviceId: localDeviceId,
-          messageId: message.id,
-          peerId: peerId,
-          hopCount: forwardedMessage.hopCount,
-          details: 'Stored message transmitted to $address',
+      try {
+        final recorded = await DatabaseHelper.instance.recordMessageAttempt(
+          message.id,
+          now,
+        );
+        if (!recorded) continue;
+        final forwardedMessage = message.copyWith(hopCount: nextHopCount);
+        final success = await sendPacketToDevice(
+          address,
+          forwardedMessage.toWireJson(),
         );
 
-        debugPrint('Stored message ${message.id} transmitted to $peerId');
-      } else {
-        debugPrint('Failed to transmit stored message ${message.id}');
+        if (success) {
+          networkLogger.log(
+            eventType: isOriginalSender ? 'SEND' : 'FORWARD',
+            deviceId: localDeviceId,
+            messageId: message.id,
+            peerId: peerId,
+            hopCount: forwardedMessage.hopCount,
+            details: 'Stored message transmitted to $address',
+          );
 
-        break;
+          debugPrint('Stored message ${message.id} transmitted to $peerId');
+        } else {
+          debugPrint('Failed to transmit stored message ${message.id}');
+
+          break;
+        }
+      } finally {
+        forwardingMessageIds.remove(message.id);
       }
+    }
+  }
+
+  Future<void> migrateLegacyOutgoingMessages({String? onlyPeerId}) async {
+    if (localDeviceId.isEmpty) return;
+
+    final database = DatabaseHelper.instance;
+    final messages = await database.getLegacyOutgoingMessages(localDeviceId);
+
+    for (final message in messages) {
+      if (onlyPeerId != null && message.receiverId != onlyPeerId) continue;
+      if (!migratingMessageIds.add(message.id)) continue;
+      if (message.text.trim().isEmpty) {
+        await database.markMessageFailed(message.id);
+        migratingMessageIds.remove(message.id);
+        continue;
+      }
+
+      try {
+        final encrypted = await endToEndEncryptionService.encryptForPeer(
+          plaintext: message.text,
+          localDeviceId: localDeviceId,
+          receiverId: message.receiverId,
+          messageId: message.id,
+          createdAt: message.createdAt,
+        );
+        await database.updateEncryptedPayload(
+          message.id,
+          jsonEncode(encrypted),
+        );
+        debugPrint('Migrated queued message to E2EE: ${message.id}');
+      } on StateError {
+        // Leave queued messages intact until the peer key is verified.
+      } finally {
+        migratingMessageIds.remove(message.id);
+      }
+    }
+  }
+
+  Future<void> retryPendingMessages() async {
+    if (!mounted || retryingMessages || localDeviceId.isEmpty) return;
+
+    retryingMessages = true;
+    try {
+      await DatabaseHelper.instance.expireOverdueMessages(
+        DateTime.now().toUtc(),
+      );
+      await migrateLegacyOutgoingMessages();
+      for (final address in List<String>.from(connectedAddresses)) {
+        if (!mounted) break;
+        if (peerIdsByAddress[address] == null) continue;
+        await forwardMessagesToPeer(address);
+      }
+      await loadConversations();
+    } catch (error) {
+      debugPrint('Message retry error: $error');
+    } finally {
+      retryingMessages = false;
     }
   }
 
@@ -862,7 +979,7 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       if (packetType == 'receipt_ack') {
-        handleReceiptAck(data, senderAddress);
+        await handleReceiptAck(data, senderAddress);
         return;
       }
 
@@ -985,9 +1102,20 @@ class _HomeScreenState extends State<HomeScreen> {
       if (packetType == 'ack') {
         final messageId = data['messageId'];
         final senderDeviceId = data['deviceId'];
+        final peerId = peerIdsByAddress[senderAddress];
 
-        if (messageId is String && senderDeviceId is String) {
-          handleAck(messageId, senderDeviceId, senderAddress);
+        if (messageId is String && senderDeviceId is String && peerId != null) {
+          final authenticated = await ReceiptAuthenticationService.instance
+              .verifyHopAck(
+                packet: data,
+                localDeviceId: localDeviceId,
+                peerId: peerId,
+              );
+          if (authenticated) {
+            await handleAck(messageId, senderDeviceId, senderAddress);
+          } else {
+            debugPrint('ACK rejected: authentication failed');
+          }
         }
 
         return;
@@ -1033,6 +1161,11 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
+      if (!receipt.isAuthenticated) {
+        debugPrint('Receipt rejected: missing or unsupported authentication');
+        return;
+      }
+
       if (data['id'] != receipt.id ||
           receipt.messageId.isEmpty ||
           receipt.senderId.isEmpty ||
@@ -1053,6 +1186,13 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       if (receipt.receiverId == localDeviceId) {
+        final authenticated = await ReceiptAuthenticationService.instance
+            .verify(receipt: receipt, localDeviceId: localDeviceId);
+        if (!authenticated) {
+          debugPrint('Receipt rejected: authentication failed');
+          return;
+        }
+
         final updatedMessage = await DatabaseHelper.instance
             .processFinalReceipt(receipt, localDeviceId);
 
@@ -1477,6 +1617,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> saveRelayMessage(Message message, String senderAddress) async {
     try {
+      if (!message.isEndToEndEncrypted) {
+        debugPrint('Rejected non-E2EE relay message: ${message.id}');
+        return;
+      }
+
       if (message.hopCount >= maxHopCount) {
         debugPrint('Hop limit reached: ${message.id}');
         return;
@@ -1521,29 +1666,7 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
-      final forwardedMessage = relayMessage.copyWith(
-        hopCount: relayMessage.hopCount + 1,
-      );
-
-      final success = await sendPacketToDevice(
-        nextHopAddress,
-        forwardedMessage.toWireJson(),
-      );
-
-      if (success) {
-        networkLogger.log(
-          eventType: 'FORWARD',
-          deviceId: localDeviceId,
-          messageId: message.id,
-          peerId: peerIdsByAddress[nextHopAddress],
-          hopCount: forwardedMessage.hopCount,
-          details: 'Forwarded to $nextHopAddress',
-        );
-
-        debugPrint('Message ${message.id} forwarded to $nextHopAddress');
-      } else {
-        debugPrint('Forwarding failed: ${message.id}');
-      }
+      await forwardMessagesToPeer(nextHopAddress);
     } catch (e) {
       debugPrint('Relay error: $e');
     }
@@ -1596,6 +1719,115 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> showPeerSecurityDialog(String peerId) async {
+    if (localDeviceId.isEmpty || peerId.isEmpty) return;
+
+    try {
+      final verification = KeyVerificationService.instance;
+      final localFingerprint = await KeyManagementService.instance
+          .getLocalFingerprint(localDeviceId);
+      final peerFingerprint = await verification.getPeerFingerprint(peerId);
+      final isVerified = await verification.isPeerVerified(peerId);
+
+      if (!mounted) return;
+
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('End-to-end encryption'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  isVerified ? 'This peer key is verified on this device.' : 'Verify the peer key before sending encrypted messages.',
+                ),
+                const SizedBox(height: 16),
+                const Text(
+                  'This device fingerprint',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 4),
+                SelectableText(localFingerprint),
+                const SizedBox(height: 12),
+                const Text(
+                  'Peer fingerprint',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 4),
+                SelectableText(peerFingerprint ?? 'Not received yet'),
+                const SizedBox(height: 12),
+                const Text(
+                  'Compare the peer fingerprint above with the “This device” '
+                  'fingerprint shown on the peer’s phone, using an in-person '
+                  'or otherwise trusted channel. Confirm separately on both '
+                  'phones.',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            if (isVerified)
+              TextButton(
+                onPressed: () async {
+                  await verification.revokeVerification(peerId);
+                  if (dialogContext.mounted) Navigator.pop(dialogContext);
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Peer key trust removed')),
+                    );
+                  }
+                },
+                child: const Text('Remove trust'),
+              )
+            else if (peerFingerprint != null)
+              FilledButton(
+                onPressed: () async {
+                  final trusted = await verification.verifyPeer(
+                    deviceId: peerId,
+                    trustedFingerprint: peerFingerprint,
+                  );
+                  if (dialogContext.mounted) Navigator.pop(dialogContext);
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        trusted
+                            ? 'Peer key verified'
+                            : 'Peer key verification failed',
+                      ),
+                    ),
+                  );
+                  if (trusted) {
+                    setState(() {
+                      status = 'E2EE key verified for $peerId';
+                    });
+                    await migrateLegacyOutgoingMessages(onlyPeerId: peerId);
+                    final nextHop = findNextHopAddress(peerId);
+                    if (nextHop != null) {
+                      await forwardMessagesToPeer(nextHop);
+                    }
+                  }
+                },
+                child: const Text('I compared the fingerprints'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not load peer security details: $error')),
+      );
+    }
+  }
+
   Future<void> debugVerifyPeer() async {
     if (!kDebugMode) return;
 
@@ -1638,9 +1870,38 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted || localDeviceId.isEmpty) return;
 
     try {
-      await DatabaseHelper.instance.markConversationAsRead(
+      final database = DatabaseHelper.instance;
+      final unreadMessages = await database.getUnreadMessages(
         localDeviceId,
         peerId,
+      );
+
+      final readReceipts = <Receipt>[];
+      for (final message in unreadMessages) {
+        final receipt = Receipt(
+          messageId: message.id,
+          type: 'read_ack',
+          senderId: localDeviceId,
+          receiverId: peerId,
+          createdAt: DateTime.now().toUtc(),
+        );
+        try {
+          readReceipts.add(
+            await ReceiptAuthenticationService.instance.authenticate(
+              receipt: receipt,
+              localDeviceId: localDeviceId,
+            ),
+          );
+        } catch (error) {
+          debugPrint('Could not authenticate read receipt: $error');
+        }
+      }
+
+      await database.markMessagesAsRead(
+        localDeviceId,
+        peerId,
+        unreadMessages.map((message) => message.id).toList(),
+        readReceipts,
       );
 
       unawaited(forwardPendingReceipts());
@@ -1719,23 +1980,13 @@ class _HomeScreenState extends State<HomeScreen> {
     required String messageId,
     required DateTime createdAt,
   }) async {
-    if (enableE2ee) {
-      final encrypted = await endToEndEncryptionService.encryptForPeer(
-        plaintext: text,
-        localDeviceId: localDeviceId,
-        receiverId: receiverId,
-        messageId: messageId,
-        createdAt: createdAt,
-      );
-
-      return jsonEncode(encrypted);
-    }
-
-    final encrypted = await encryptionService.encrypt(
-      text,
-      encryptionService.demoKey,
+    final encrypted = await endToEndEncryptionService.encryptForPeer(
+      plaintext: text,
+      localDeviceId: localDeviceId,
+      receiverId: receiverId,
+      messageId: messageId,
+      createdAt: createdAt,
     );
-
     return jsonEncode(encrypted);
   }
 
@@ -1796,11 +2047,23 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       final isDirectConnection = findAddressByDeviceId(peerId) != null;
-
-      final success = await sendPacketToDevice(
-        nextHopAddress,
-        message.toWireJson(),
-      );
+      var success = false;
+      if (forwardingMessageIds.add(message.id)) {
+        try {
+          final recorded = await DatabaseHelper.instance.recordMessageAttempt(
+            message.id,
+            DateTime.now().toUtc(),
+          );
+          if (recorded) {
+            success = await sendPacketToDevice(
+              nextHopAddress,
+              message.toWireJson(),
+            );
+          }
+        } finally {
+          forwardingMessageIds.remove(message.id);
+        }
+      }
 
       if (!mounted) return;
 
@@ -1851,6 +2114,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     receiptRetryTimer?.cancel();
+    messageRetryTimer?.cancel();
     eventSubscription?.cancel();
     messageController.dispose();
     scrollController.dispose();

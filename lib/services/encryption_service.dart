@@ -9,10 +9,6 @@ class EncryptionService {
 
   final AesGcm algorithm = AesGcm.with256bits();
 
-  final SecretKey demoKey = SecretKey(
-    List<int>.generate(32, (index) => index + 1),
-  );
-
   Future<Map<String, String>> encrypt(
     String plaintext,
     SecretKey key, {

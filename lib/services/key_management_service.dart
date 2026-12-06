@@ -111,6 +111,65 @@ class KeyManagementService {
     return _hkdf.deriveKey(secretKey: sharedSecret, nonce: salt, info: info);
   }
 
+  Future<SecretKey> deriveReceiptAuthenticationKey({
+    required String remotePublicKey,
+    required String senderId,
+    required String receiverId,
+  }) async {
+    if (senderId.isEmpty || receiverId.isEmpty || senderId == receiverId) {
+      throw ArgumentError('Invalid receipt participants');
+    }
+
+    final sharedSecret = await deriveSharedSecret(remotePublicKey);
+    final info = utf8.encode(
+      jsonEncode([
+        'multihop-messenger',
+        'receipt-authentication',
+        'hmac-sha256-hkdf-v1',
+        senderId,
+        receiverId,
+      ]),
+    );
+
+    return _hkdf.deriveKey(
+      secretKey: sharedSecret,
+      nonce: utf8.encode('multihop-messenger-receipt-hkdf-v1'),
+      info: info,
+    );
+  }
+
+  Future<SecretKey> deriveControlAuthenticationKey({
+    required String remotePublicKey,
+    required String purpose,
+    required String senderId,
+    required String receiverId,
+  }) async {
+    if (purpose.isEmpty ||
+        senderId.isEmpty ||
+        receiverId.isEmpty ||
+        senderId == receiverId) {
+      throw ArgumentError('Invalid control packet participants');
+    }
+
+    final sharedSecret = await deriveSharedSecret(remotePublicKey);
+    final info = utf8.encode(
+      jsonEncode([
+        'multihop-messenger',
+        'peer-control-authentication',
+        'hmac-sha256-hkdf-v1',
+        purpose,
+        senderId,
+        receiverId,
+      ]),
+    );
+
+    return _hkdf.deriveKey(
+      secretKey: sharedSecret,
+      nonce: utf8.encode('multihop-messenger-control-hkdf-v1'),
+      info: info,
+    );
+  }
+
   Future<String> getPublicKeyFingerprint({
     required String deviceId,
     required String publicKey,

@@ -70,11 +70,11 @@ The following distinction is important for the first pre-defense: **implemented 
 | Local device UUID and message UUID | **Implemented in code** | device_identity.dart, message.dart |
 | SQLite message records | **Implemented in code** | database_helper.dart |
 | Preliminary relay-message storage, duplicate-ID handling, hop-count limit | **Partially implemented** | Message insertion and forwarding handlers in lib/main.dart |
-| Reliable offline queueing of newly composed messages before a connection | **Not yet verified / incomplete** | The current send action requires an active Bluetooth connection |
+| Persistent offline queue and message retries | **Implemented in code; device-level validation required** | Exponential backoff, retry state in SQLite, and 24-hour message TTL |
 | General multi-hop forwarding through arbitrary available relays | **Not yet verified / incomplete** | Current forwarding is primarily destination-ID driven |
 | Epidemic forwarding | **Planned for research comparison** | No complete policy implementation confirmed in this snapshot |
 | Binary Spray-and-Wait forwarding | **Planned for research comparison** | No copy-token algorithm confirmed in this snapshot |
-| Message status updates | **Partially implemented** | Hop ACK plus end-recipient delivery/read receipts update `pending → forwarded → delivered → read`; TTL expiry and robust automatic retry remain incomplete |
+| Message status updates | **Implemented in code; device-level validation required** | Hop ACK sets `forwarded`; authenticated end-recipient receipts set `delivered` / `read`; expired and failed states are surfaced |
 | Structured experimental event logs and metric export | **Planned** | Needed for reproducible evaluation |
 | End-to-end message encryption | **Implemented in source code; device-level validation still required** | X25519 + HKDF-SHA256 + AES-256-GCM; relays forward ciphertext and cannot decrypt message bodies |
 
@@ -82,9 +82,9 @@ The development team has reported preliminary Bluetooth connectivity success. Th
 
 ### E2EE message flow
 
-When built with `--dart-define=ENABLE_E2EE=true`, new messages use X25519 shared-secret derivation, HKDF-SHA256, and AES-256-GCM. The AES-GCM AAD binds the ciphertext to the protocol version, message ID, sender ID, receiver ID, and UTC creation time. Relays may update `hopCount`; it is intentionally outside the authenticated metadata. Receivers continue to accept the previous E2EE v1 payloads (without AAD) and the legacy demo-key format when E2EE is disabled. Unknown encryption versions and failed authentication are rejected before saving a received message or creating its delivery receipt.
+New messages use X25519 shared-secret derivation, HKDF-SHA256, and AES-256-GCM. Before sending or decrypting E2EE messages, users must compare peer fingerprints over a trusted channel and confirm them from the conversation security control on both devices. The AES-GCM AAD binds the ciphertext to the protocol version, message ID, sender ID, receiver ID, and UTC creation time. Relays may update `hopCount`; it is intentionally outside the authenticated metadata. Receivers continue to accept previous E2EE v1 payloads (without AAD). Previously queued legacy demo-key messages are re-encrypted from the sender's local plaintext after the peer key is verified; undeliverable legacy relay copies are marked failed. Incoming legacy packets are rejected because the demo key has been removed. Unknown encryption versions and failed authentication are rejected before saving a received message or creating its delivery receipt.
 
-Delivery and read receipts continue to drive message status transitions (`pending`, `forwarded`, `delivered`, `read`). Receipt packets are not encrypted by this message-body E2EE layer.
+Delivery and read receipts use an end-to-end HMAC derived separately from the peer message key. Relays preserve and forward the signed receipt; the original sender verifies it before changing status to `delivered` or `read`. Hop ACKs and receipt ACKs use a separate HMAC key for each verified adjacent peer; a hop ACK only changes status to `forwarded`. Devices must verify fingerprints for peers whose hop ACKs they exchange. Pending messages retry with exponential backoff and expire after 24 hours. Local legacy messages remain readable; queued outgoing demo-key messages are re-encrypted after peer verification, while old in-flight demo-key packets are rejected.
 
 ## 6. Repository structure
 
