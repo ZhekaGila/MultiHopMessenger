@@ -1,3 +1,18 @@
+class NetworkLogEventTypes {
+  static const encryptionStarted = 'ENCRYPTION_STARTED';
+  static const encryptionSuccess = 'ENCRYPTION_SUCCESS';
+  static const encryptionFailed = 'ENCRYPTION_FAILED';
+
+  static const decryptionStarted = 'DECRYPTION_STARTED';
+  static const decryptionSuccess = 'DECRYPTION_SUCCESS';
+  static const decryptionFailed = 'DECRYPTION_FAILED';
+
+  static const queueEnqueued = 'QUEUE_ENQUEUED';
+  static const queueWaiting = 'QUEUE_WAITING';
+  static const queueRetry = 'QUEUE_RETRY';
+  static const queueExpired = 'QUEUE_EXPIRED';
+}
+
 class NetworkLog {
   final int? id;
   final DateTime timestamp;

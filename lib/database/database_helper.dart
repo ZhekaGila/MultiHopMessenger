@@ -754,9 +754,9 @@ class DatabaseHelper {
     return updatedRows == 1;
   }
 
-  Future<void> expireOverdueMessages(DateTime now) async {
+  Future<int> expireOverdueMessages(DateTime now) async {
     final db = await database;
-    await db.update(
+    return db.update(
       'messages',
       {'status': 'expired'},
       where: 'status IN (?, ?) AND expires_at <= ?',
