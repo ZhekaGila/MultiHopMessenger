@@ -156,27 +156,9 @@ extension _ConversationTabBuilder on _HomeScreenState {
                                 ),
                                 if (isMine) ...[
                                   const SizedBox(width: 5),
-                                  Tooltip(
-                                    message: message.status,
-                                    child: Icon(
-                                      message.status == 'failed' ||
-                                              message.status == 'expired'
-                                          ? Icons.error_outline
-                                          : message.status == 'delivered' ||
-                                                message.status == 'read'
-                                          ? Icons.done_all
-                                          : message.status == 'forwarded'
-                                          ? Icons.check
-                                          : message.status == 'sent'
-                                          ? Icons.check
-                                          : Icons.access_time,
-                                      size: 14,
-                                      color:
-                                          message.status == 'failed' ||
-                                              message.status == 'expired'
-                                          ? Colors.redAccent
-                                          : meshBlueSoft,
-                                    ),
+                                  MessageStatusIndicator(
+                                    status: message.status,
+                                    baseColor: meshBlueSoft,
                                   ),
                                 ],
                               ],

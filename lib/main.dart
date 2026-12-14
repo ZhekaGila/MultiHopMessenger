@@ -24,6 +24,8 @@ import 'dart:convert';
 
 import 'screens/network_logs_screen.dart';
 
+import 'widgets/message_status_indicator.dart';
+
 part 'screens/home_screen.dart';
 part 'widgets/devices_tab.dart';
 part 'widgets/chats_tab.dart';
