@@ -785,6 +785,16 @@ class _HomeScreenState extends State<HomeScreen> {
           now,
         );
         if (!recorded) continue;
+        if (message.retryCount > 0) {
+          await networkLogger.log(
+            eventType: NetworkLogEventTypes.queueRetry,
+            deviceId: localDeviceId,
+            messageId: message.id,
+            peerId: peerId,
+            hopCount: message.hopCount,
+            details: 'Retry attempt ${message.retryCount + 1}',
+          );
+        }
         final forwardedMessage = message.copyWith(hopCount: nextHopCount);
         final success = await sendPacketToDevice(
           address,
@@ -854,9 +864,16 @@ class _HomeScreenState extends State<HomeScreen> {
 
     retryingMessages = true;
     try {
-      await DatabaseHelper.instance.expireOverdueMessages(
+      final expiredCount = await DatabaseHelper.instance.expireOverdueMessages(
         DateTime.now().toUtc(),
       );
+      if (expiredCount > 0) {
+        await networkLogger.log(
+          eventType: NetworkLogEventTypes.queueExpired,
+          deviceId: localDeviceId,
+          details: '$expiredCount overdue message(s) expired',
+        );
+      }
       await migrateLegacyOutgoingMessages();
       for (final address in List<String>.from(connectedAddresses)) {
         if (!mounted) break;
@@ -2024,6 +2041,14 @@ class _HomeScreenState extends State<HomeScreen> {
         throw StateError('Failed to save outgoing message');
       }
 
+      await networkLogger.log(
+        eventType: NetworkLogEventTypes.queueEnqueued,
+        deviceId: localDeviceId,
+        messageId: message.id,
+        peerId: peerId,
+        details: 'Outgoing message persisted locally',
+      );
+
       if (!mounted) return;
 
       setState(() {
@@ -2038,6 +2063,13 @@ class _HomeScreenState extends State<HomeScreen> {
       final nextHopAddress = findNextHopAddress(peerId);
 
       if (nextHopAddress == null) {
+        await networkLogger.log(
+          eventType: NetworkLogEventTypes.queueWaiting,
+          deviceId: localDeviceId,
+          messageId: message.id,
+          peerId: peerId,
+          details: 'No route available. Message remains queued.',
+        );
         setState(() {
           status = 'No route available. Message queued.';
         });
@@ -2076,6 +2108,16 @@ class _HomeScreenState extends State<HomeScreen> {
           status = 'Send failed. Message queued.';
         }
       });
+
+      if (!success) {
+        await networkLogger.log(
+          eventType: NetworkLogEventTypes.queueWaiting,
+          deviceId: localDeviceId,
+          messageId: message.id,
+          peerId: peerId,
+          details: 'Transmission unsuccessful. Message remains pending.',
+        );
+      }
 
       await loadConversations();
     } catch (e) {

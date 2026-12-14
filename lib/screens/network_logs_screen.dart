@@ -33,6 +33,16 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
     'RECEIVE',
     'FORWARD',
     'ACK',
+    NetworkLogEventTypes.encryptionStarted,
+    NetworkLogEventTypes.encryptionSuccess,
+    NetworkLogEventTypes.encryptionFailed,
+    NetworkLogEventTypes.decryptionStarted,
+    NetworkLogEventTypes.decryptionSuccess,
+    NetworkLogEventTypes.decryptionFailed,
+    NetworkLogEventTypes.queueEnqueued,
+    NetworkLogEventTypes.queueWaiting,
+    NetworkLogEventTypes.queueRetry,
+    NetworkLogEventTypes.queueExpired,
   ];
 
   @override
@@ -194,6 +204,26 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
         return Icons.alt_route;
       case 'ACK':
         return Icons.check_circle_outline;
+      case NetworkLogEventTypes.encryptionStarted:
+        return Icons.lock_outline;
+      case NetworkLogEventTypes.encryptionSuccess:
+        return Icons.lock;
+      case NetworkLogEventTypes.encryptionFailed:
+        return Icons.error_outline;
+      case NetworkLogEventTypes.decryptionStarted:
+        return Icons.lock_open_outlined;
+      case NetworkLogEventTypes.decryptionSuccess:
+        return Icons.lock_open;
+      case NetworkLogEventTypes.decryptionFailed:
+        return Icons.gpp_bad;
+      case NetworkLogEventTypes.queueEnqueued:
+        return Icons.playlist_add;
+      case NetworkLogEventTypes.queueWaiting:
+        return Icons.hourglass_empty;
+      case NetworkLogEventTypes.queueRetry:
+        return Icons.replay;
+      case NetworkLogEventTypes.queueExpired:
+        return Icons.timer_off_outlined;
       default:
         return Icons.info_outline;
     }
@@ -213,6 +243,21 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
       case 'SEND_FAILED':
       case 'DISCONNECT':
         return const Color(0xFFB3261E);
+      case NetworkLogEventTypes.encryptionSuccess:
+      case NetworkLogEventTypes.decryptionSuccess:
+        return const Color(0xFF2E7D32);
+      case NetworkLogEventTypes.encryptionFailed:
+      case NetworkLogEventTypes.decryptionFailed:
+        return const Color(0xFFB3261E);
+      case NetworkLogEventTypes.encryptionStarted:
+      case NetworkLogEventTypes.decryptionStarted:
+      case NetworkLogEventTypes.queueEnqueued:
+        return meshBlue;
+      case NetworkLogEventTypes.queueWaiting:
+      case NetworkLogEventTypes.queueRetry:
+        return const Color(0xFF8A5D00);
+      case NetworkLogEventTypes.queueExpired:
+        return meshTextMuted;
       default:
         return meshTextMuted;
     }
