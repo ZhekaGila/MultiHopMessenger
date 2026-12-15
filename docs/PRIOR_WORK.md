@@ -5,7 +5,7 @@
 - **Project Title:** Opportunistic Multi-Hop Messaging System for Android Smartphones
 - **Snapshot Date:** 2026-12-14
 - **Repository:** [https://github.com/ZhekaGila/MultiHopMessenger](https://github.com/ZhekaGila/MultiHopMessenger)
-- **Baseline Branch:** `defense-testing`
+- **Baseline Branch:** `e2ee-metadata-aad`
 - **Remote Tracking Branch:** `origin/e2ee-metadata-aad`
 - **Baseline Commit:** `91249352d6ffc7ed6e244bb157d586c97b52df36`
 - **Commit Description:** Complete E2EE receipts and message reliability

@@ -143,3 +143,41 @@ The detailed RACI matrix and development governance procedures are subject to te
 - [Project Charter](CHARTER.md)
 - [Agreed MVP](MVP.md)
 - [Prior-Work Snapshot](PRIOR_WORK.md)
+
+## 10. Additional Technical and Repository Responsibilities
+
+In addition to her primary role in Documentation and Academic Coordination, Zhaniya Abdraiym undertook selected technical and repository-related responsibilities during the current project iteration.
+
+These additional contributions supported application logic, diagnostic capabilities, testing, and development traceability.
+
+### Additional Technical Contributions
+
+| Task | Responsibilities | Evidence |
+|---|---|---|
+| Message Delivery Status Indicators (Issue #8) | Implemented a reusable message status indicator component, integrated it into the conversation interface, and added corresponding unit tests. | Commit `a9d977a`; branch `feature/message-status-indicators`; files `lib/widgets/message_status_indicator.dart`, `lib/widgets/conversation_tab.dart`, `lib/main.dart`, and `test/message_status_indicator_test.dart`. |
+| Encryption and Queue Diagnostic Logging (Issue #9) | Added diagnostic event types and logging-related functionality, integrated logging into the application and encryption service, and implemented a network logs screen with corresponding tests. | Commit `869e7e0`; branch `feature/diagnostic-logs`; files `lib/models/network_log.dart`, `lib/screens/network_logs_screen.dart`, `lib/screens/home_screen.dart`, `lib/services/end_to_end_encryption_service.dart`, `lib/database/database_helper.dart`, and `test/network_log_event_types_test.dart`. |
+
+### Repository and Quality Assurance Responsibilities
+
+Additional responsibilities included:
+
+- Working with dedicated Git feature branches linked to development tasks.
+- Maintaining traceability between implementation commits and GitHub Issues.
+- Supporting the pull request-based integration workflow.
+- Verifying implemented functionality through automated Flutter tests.
+- Supporting project documentation and repository governance procedures.
+- Providing implementation and testing evidence for individual contribution assessment.
+
+### Responsibility Boundaries
+
+These additional contributions complement, rather than replace, Zhaniya Abdraiym's primary responsibility for Documentation and Academic Coordination.
+
+They do not transfer ownership of the core Bluetooth networking architecture, database architecture, or end-to-end encryption design from their designated primary owners.
+
+The additional technical tasks demonstrate flexible team collaboration and contribution beyond the initially assigned primary role.
+
+### Verification of Contributions
+
+The contributions described above are traceable through the corresponding Git branches, commits, source files, and automated tests.
+
+Both feature branches have been integrated into the current `main` branch. Their commits are reachable from `origin/main`.
