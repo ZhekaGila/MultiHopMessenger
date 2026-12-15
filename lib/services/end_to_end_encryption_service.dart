@@ -107,10 +107,6 @@ class EndToEndEncryptionService {
       createdAt: createdAt,
     );
 
-    return _encryption.decrypt(
-      encrypted,
-      messageKey,
-      associatedData: aad,
-    );
+    return _encryption.decrypt(encrypted, messageKey, associatedData: aad);
   }
 }

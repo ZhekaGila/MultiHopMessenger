@@ -15,6 +15,9 @@ class Message {
   final int retryCount;
   final DateTime? lastAttemptAt;
   final DateTime expiresAt;
+  final int copiesRemaining;
+
+  static const int defaultCopyBudget = 8;
 
   static const Duration defaultTtl = Duration(hours: 24);
 
@@ -104,6 +107,7 @@ class Message {
     this.isRead = true,
     this.retryCount = 0,
     this.lastAttemptAt,
+    this.copiesRemaining = 1,
     DateTime? expiresAt,
   }) : expiresAt = expiresAt ?? createdAt.toUtc().add(Message.defaultTtl);
 
@@ -122,6 +126,7 @@ class Message {
       createdAt: DateTime.now().toUtc(),
       status: 'pending',
       hopCount: 0,
+      copiesRemaining: defaultCopyBudget,
     );
   }
 
@@ -202,6 +207,7 @@ class Message {
       'retry_count': retryCount,
       'last_attempt_at': lastAttemptAt?.toUtc().toIso8601String(),
       'expires_at': expiresAt.toUtc().toIso8601String(),
+      'copies_remaining': copiesRemaining,
     };
   }
 
@@ -220,6 +226,7 @@ class Message {
       lastAttemptAt: map['last_attempt_at'] == null
           ? null
           : DateTime.parse(map['last_attempt_at'] as String),
+      copiesRemaining: map['copies_remaining'] as int? ?? 1,
       expiresAt: map['expires_at'] == null
           ? DateTime.parse(map['created_at'] as String).toUtc().add(defaultTtl)
           : DateTime.parse(map['expires_at'] as String),
@@ -234,6 +241,7 @@ class Message {
     bool? isRead,
     int? retryCount,
     DateTime? lastAttemptAt,
+    int? copiesRemaining,
     DateTime? expiresAt,
   }) {
     return Message(
@@ -249,6 +257,7 @@ class Message {
       retryCount: retryCount ?? this.retryCount,
       lastAttemptAt: lastAttemptAt ?? this.lastAttemptAt,
       expiresAt: expiresAt ?? this.expiresAt,
+      copiesRemaining: copiesRemaining ?? this.copiesRemaining,
     );
   }
 
