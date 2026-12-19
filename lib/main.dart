@@ -13,6 +13,7 @@ import 'models/network_log.dart';
 import 'models/receipt.dart';
 import 'models/route_entry.dart';
 import 'services/device_identity.dart';
+import 'services/online_messaging_service.dart';
 import 'services/bluetooth_service.dart';
 import 'services/routing_service.dart';
 import 'services/network_logger.dart';

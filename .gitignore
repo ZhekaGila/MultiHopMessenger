@@ -86,3 +86,9 @@ google-services.json
 >>>>>>> a38bde79416ab47cc58633db6ad46f58037e968d
 
 devtools_options.yaml
+
+# Local online mailbox data
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+__pycache__/

@@ -51,6 +51,24 @@ extension _DevicesTabBuilder on _HomeScreenState {
             style: const TextStyle(color: meshTextMuted, fontSize: 12),
           ),
         ],
+        const SizedBox(height: 12),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.cloud_outlined),
+            title: const Text('Online mailbox'),
+            subtitle: Text(onlineStatus),
+            trailing: TextButton(
+              onPressed: showOnlineSettings,
+              child: const Text('Settings'),
+            ),
+          ),
+        ),
+        if (online.isConnected)
+          OutlinedButton.icon(
+            onPressed: showOnlinePeerDialog,
+            icon: const Icon(Icons.person_add),
+            label: const Text('New online chat'),
+          ),
         const SizedBox(height: 16),
         Card(
           child: Padding(

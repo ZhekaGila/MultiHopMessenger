@@ -89,6 +89,228 @@ class _HomeScreenState extends State<HomeScreen> {
     if (mounted) setState(() => selectedPolicy = policy);
   }
 
+  static const onlineUrlPreference = 'online_mailbox_url';
+  final online = OnlineMessagingService.instance;
+  String? onlineUrl;
+  bool onlineSyncing = false;
+  DateTime? lastOnlineConnectAttempt;
+  String onlineStatus = 'Disabled';
+
+  Future<void> loadOnlineSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() => onlineUrl = prefs.getString(onlineUrlPreference));
+    if (onlineUrl != null) unawaited(syncOnline());
+  }
+
+  Future<void> showOnlineSettings() async {
+    final controller = TextEditingController(text: onlineUrl ?? '');
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Online mailbox'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(
+            labelText: 'HTTPS server address',
+            hintText: 'https://messenger.example.org',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ''),
+            child: const Text('Disable'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Connect'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (result == null || !mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    if (result.isEmpty) {
+      online.disconnect();
+      await prefs.remove(onlineUrlPreference);
+      if (mounted) {
+        setState(() {
+          onlineUrl = null;
+          onlineStatus = 'Disabled';
+        });
+      }
+      return;
+    }
+    try {
+      final url = OnlineMessagingService.validateServer(result).toString();
+      await prefs.setString(onlineUrlPreference, url);
+      online.disconnect();
+      lastOnlineConnectAttempt = null;
+      if (mounted) {
+        setState(() {
+          onlineUrl = url;
+          onlineStatus = 'Connecting';
+        });
+      }
+      await syncOnline();
+    } catch (error) {
+      if (mounted) setState(() => onlineStatus = 'Connection failed: $error');
+    }
+  }
+
+  Future<void> showOnlinePeerDialog() async {
+    final controller = TextEditingController();
+    final id = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('New online chat'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(labelText: 'Peer device UUID'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Find'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (id == null || id.isEmpty || !mounted) return;
+    try {
+      final key = await online.publicKeyFor(id);
+      if (!await rememberPeerPublicKey(id, key)) {
+        throw StateError('Conflicting or invalid key');
+      }
+      await openConversation(id);
+      if (mounted) await showPeerSecurityDialog(id);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Peer lookup failed: $error')));
+      }
+    }
+  }
+
+  Future<void> syncOnline() async {
+    final url = onlineUrl;
+    if (!mounted || localDeviceId.isEmpty || url == null || onlineSyncing) {
+      return;
+    }
+    onlineSyncing = true;
+    try {
+      if (!online.isConnected) {
+        final now = DateTime.now().toUtc();
+        if (lastOnlineConnectAttempt != null &&
+            now.difference(lastOnlineConnectAttempt!) <
+                const Duration(seconds: 15)) {
+          return;
+        }
+        lastOnlineConnectAttempt = now;
+        await online.connect(url, localDeviceId);
+      }
+      if (!mounted || onlineUrl != url) {
+        online.disconnect();
+        return;
+      }
+      if (onlineStatus != 'Connected') {
+        setState(() => onlineStatus = 'Connected');
+      }
+      final db = DatabaseHelper.instance;
+      for (final item in await online.inbox()) {
+        try {
+          final id = item['id'] as String;
+          final envelope = item['envelope'] as Map<String, dynamic>;
+          final packet = envelope['packet'] as Map<String, dynamic>;
+          var processed = false;
+          if (envelope['kind'] == 'chat') {
+            final message = Message.fromWireJson(jsonEncode(packet));
+            if (message.receiverId != localDeviceId ||
+                !message.expiresAt.isAfter(DateTime.now().toUtc())) {
+              processed = true;
+            } else {
+              processed = await saveReceivedJsonMessage(message, '');
+            }
+          } else if (envelope['kind'] == 'receipt') {
+            final receipt = Receipt.fromJson(packet);
+            if (receipt.receiverId == localDeviceId &&
+                await ReceiptAuthenticationService.instance.verify(
+                  receipt: receipt,
+                  localDeviceId: localDeviceId,
+                )) {
+              final updated = await db.processFinalReceipt(
+                receipt,
+                localDeviceId,
+              );
+              if (updated != null) {
+                processed = true;
+                if (mounted) {
+                  final index = conversationMessages.indexWhere(
+                    (m) => m.id == updated.id,
+                  );
+                  if (index >= 0) {
+                    setState(() => conversationMessages[index] = updated);
+                  }
+                }
+              }
+            }
+          }
+          if (processed) await online.acknowledge(id);
+        } catch (error) {
+          debugPrint('Online inbox item deferred: ${error.runtimeType}');
+        }
+      }
+      for (final message in await db.getOnlinePendingMessages(
+        localDeviceId,
+        DateTime.now().toUtc(),
+      )) {
+        // Keep research forwarding experiments isolated from the online transport.
+        if (message.forwardingPolicy != ForwardingPolicy.direct ||
+            !message.isEndToEndEncrypted) {
+          continue;
+        }
+        try {
+          await online.send('chat', message.toJson());
+          await db.recordOnlineUpload(message.id);
+          await markPacketSent(message.id, message.receiverId);
+        } catch (error) {
+          debugPrint('Online send deferred: ${error.runtimeType}');
+        }
+      }
+      for (final receipt in await db.getPendingReceipts()) {
+        if (receipt.senderId != localDeviceId) continue;
+        final message = await db.getMessageById(receipt.messageId);
+        if (message == null ||
+            message.forwardingPolicy != ForwardingPolicy.direct) {
+          continue;
+        }
+        try {
+          final packet = receipt.toJson()..['hop_count'] = 1;
+          await online.send('receipt', packet);
+          await db.updateReceiptStatus(receipt.id, 'delivered');
+        } catch (error) {
+          debugPrint('Online receipt deferred: ${error.runtimeType}');
+        }
+      }
+    } catch (error) {
+      if (mounted) setState(() => onlineStatus = 'Offline; retrying');
+      debugPrint('Online sync failed: ${error.runtimeType}');
+    } finally {
+      onlineSyncing = false;
+    }
+  }
+
   Timer? receiptRetryTimer;
 
   Timer? messageRetryTimer;
@@ -115,6 +337,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     initializeDeviceIdentity();
     unawaited(loadForwardingPolicy());
+    unawaited(loadOnlineSettings());
 
     loadConnectedDevices();
 
@@ -133,6 +356,7 @@ class _HomeScreenState extends State<HomeScreen> {
     });
     messageRetryTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       unawaited(retryPendingMessages());
+      unawaited(syncOnline());
     });
   }
 
@@ -658,12 +882,23 @@ class _HomeScreenState extends State<HomeScreen> {
     throw StateError('Unsupported or insecure encryption version');
   }
 
-  Future<void> saveReceivedJsonMessage(
+  Future<bool> saveReceivedJsonMessage(
     Message message,
     String senderAddress,
   ) async {
     try {
       final decryptedText = await decryptIncomingMessage(message);
+
+      final existing = await DatabaseHelper.instance.getMessageById(message.id);
+      if (existing != null) {
+        if (existing.senderId != message.senderId ||
+            existing.receiverId != message.receiverId ||
+            existing.encryptedPayload != message.encryptedPayload) {
+          return false;
+        }
+        await sendAck(message.id, senderAddress);
+        return true;
+      }
 
       final isChatVisible =
           selectedTab == 0 && selectedPeerId == message.senderId;
@@ -705,10 +940,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
       if (!inserted) {
         debugPrint('Duplicate message ignored: ${message.id}');
-        return;
+        return true;
       }
 
-      if (!mounted) return;
+      if (!mounted) return true;
 
       final senderId = savedMessage.senderId;
 
@@ -729,12 +964,14 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       await loadConversations();
+      return true;
     } catch (e) {
-      if (!mounted) return;
-
-      setState(() {
-        status = 'Receive error: $e';
-      });
+      if (mounted) {
+        setState(() {
+          status = 'Receive error: $e';
+        });
+      }
+      return false;
     }
   }
 
@@ -758,7 +995,7 @@ class _HomeScreenState extends State<HomeScreen> {
       deviceId: localDeviceId,
       messageId: messageId,
       peerId: peerId,
-      details: 'Socket write completed; awaiting acknowledgement',
+      details: 'Transport accepted; awaiting acknowledgement',
     );
   }
 
@@ -791,7 +1028,9 @@ class _HomeScreenState extends State<HomeScreen> {
         await markPacketSent(message.id, peerId);
       }
       await networkLogger.log(
-        eventType: sent ? NetworkLogEventTypes.routingSent : NetworkLogEventTypes.routingFailed,
+        eventType: sent
+            ? NetworkLogEventTypes.routingSent
+            : NetworkLogEventTypes.routingFailed,
         deviceId: localDeviceId,
         messageId: message.id,
         peerId: peerId,
@@ -2192,6 +2431,10 @@ class _HomeScreenState extends State<HomeScreen> {
         status = 'Message saved';
       });
 
+      if (message.forwardingPolicy == ForwardingPolicy.direct) {
+        unawaited(syncOnline());
+      }
+
       if (message.forwardingPolicy != ForwardingPolicy.direct) {
         await retryPendingMessages();
         await loadConversations();
@@ -2199,6 +2442,12 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       final nextHopAddress = findNextHopAddress(peerId);
+
+      if (nextHopAddress == null && onlineUrl != null) {
+        if (mounted) setState(() => status = 'Queued for online delivery');
+        await loadConversations();
+        return;
+      }
 
       if (nextHopAddress == null) {
         await networkLogger.log(

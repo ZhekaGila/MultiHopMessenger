@@ -267,3 +267,33 @@ Forwarding policy and token metadata are not authenticated by the message
 encryption. Delivery receipts still use the existing route-based forwarding
 mechanism. Validate multi-device contacts, restarts and receipt delivery on
 physical phones before reporting experimental results.
+
+### Optional online mailbox
+
+The Android app can send direct encrypted messages over an HTTPS mailbox.
+The self-hosted server stores ciphertext and delivery/read receipts in SQLite.
+It requires Python 3.9 or newer and an HTTPS reverse proxy with a trusted
+certificate. This is a research server and has no production abuse protection,
+account recovery, push notifications, or background delivery when the app is
+closed.
+
+Start the server on a machine you control:
+
+```bash
+python3 server/online_server.py --host 127.0.0.1 --port 8080 --database mailbox.sqlite3
+```
+
+Configure your HTTPS reverse proxy to forward requests to port 8080. Do not
+expose the Python HTTP listener directly to the Internet. For each phone,
+open **Devices → Online mailbox → Settings** and enter the same HTTPS origin.
+Both phones must connect once to register. Copy each device UUID from
+**This device**, then use **New online chat** on each phone to look up the
+other UUID. Compare the fingerprints over a trusted channel and confirm on
+both phones. Direct messages then queue locally and synchronize while the app
+is open. The server does not receive plaintext message bodies. It can see
+device IDs, public keys, timestamps and traffic metadata.
+
+The online channel is used for Direct route messages only. Epidemic and
+Binary Spray-and-Wait remain Bluetooth experiments. Keep the server database
+private and back it up as appropriate. Losing the device's secure storage
+requires a new identity or operator intervention for the server registration.

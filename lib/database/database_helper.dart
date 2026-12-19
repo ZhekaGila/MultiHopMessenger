@@ -142,7 +142,7 @@ class DatabaseHelper {
 
     _database = await openDatabase(
       path,
-      version: 9,
+      version: 10,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE messages (
@@ -177,8 +177,16 @@ class DatabaseHelper {
         await _createReceiptsTable(db);
         await _createDevicePublicKeysTable(db);
         await _createRoutingTables(db);
+        await db.execute(
+          'CREATE TABLE online_uploads (message_id TEXT PRIMARY KEY)',
+        );
       },
       onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 10) {
+          await db.execute(
+            'CREATE TABLE online_uploads (message_id TEXT PRIMARY KEY)',
+          );
+        }
         if (oldVersion < 9) {
           await db.execute(
             "ALTER TABLE messages ADD COLUMN forwarding_policy TEXT NOT NULL DEFAULT 'direct'",
@@ -755,6 +763,29 @@ class DatabaseHelper {
   }
 
   /// Reserve once per peer. Retries reuse the same grant after a restart.
+  Future<List<Message>> getOnlinePendingMessages(
+    String localId,
+    DateTime now,
+  ) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      """
+      SELECT * FROM messages WHERE sender_id = ? AND status IN ('pending','sent','forwarded')
+      AND expires_at > ? AND id NOT IN (SELECT message_id FROM online_uploads)
+      ORDER BY created_at
+    """,
+      [localId, now.toUtc().toIso8601String()],
+    );
+    return rows.map(Message.fromMap).toList();
+  }
+
+  Future<void> recordOnlineUpload(String messageId) async {
+    final db = await database;
+    await db.insert('online_uploads', {
+      'message_id': messageId,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+  }
+
   Future<int?> reserveTransfer(
     Message message,
     String peerId,
@@ -847,6 +878,10 @@ class DatabaseHelper {
       final cutoff = now.toUtc().toIso8601String();
       await txn.rawDelete(
         'DELETE FROM forwarding_transfers WHERE message_id IN (SELECT id FROM messages WHERE expires_at <= ?)',
+        [cutoff],
+      );
+      await txn.rawDelete(
+        'DELETE FROM online_uploads WHERE message_id IN (SELECT id FROM messages WHERE expires_at <= ?)',
         [cutoff],
       );
       final removed = await txn.delete(
