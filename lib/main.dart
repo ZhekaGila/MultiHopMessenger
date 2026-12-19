@@ -31,6 +31,8 @@ import 'dart:convert';
 import 'screens/network_logs_screen.dart';
 
 import 'widgets/message_status_indicator.dart';
+import 'widgets/online_text_input_dialog.dart';
+import 'widgets/debug_error_report.dart';
 
 part 'screens/home_screen.dart';
 part 'widgets/devices_tab.dart';
@@ -40,6 +42,7 @@ part 'widgets/new_chat_dialog.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  DebugErrorReport.install();
 
   try {
     final publicKey = await KeyManagementService.instance.getPublicKey();
@@ -73,6 +76,8 @@ class MultiHopApp extends StatelessWidget {
         );
 
     return MaterialApp(
+      builder: (context, child) =>
+          DebugErrorOverlay(child: child ?? const SizedBox.shrink()),
       debugShowCheckedModeBanner: false,
       title: 'MultiHop Messenger',
       theme: ThemeData(

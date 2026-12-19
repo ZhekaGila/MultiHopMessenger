@@ -104,35 +104,19 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> showOnlineSettings() async {
-    final controller = TextEditingController(text: onlineUrl ?? '');
     final result = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Online mailbox'),
-        content: TextField(
-          controller: controller,
-          decoration: const InputDecoration(
-            labelText: 'HTTPS server address',
-            hintText: 'https://messenger.example.org',
-          ),
+      builder: (ctx) => OnlineTextInputDialog(
+        title: 'Online mailbox',
+        initialText: onlineUrl ?? '',
+        decoration: const InputDecoration(
+          labelText: 'HTTPS server address',
+          hintText: 'https://messenger.example.org',
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, ''),
-            child: const Text('Disable'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
-            child: const Text('Connect'),
-          ),
-        ],
+        actionLabel: 'Connect',
+        allowDisable: true,
       ),
     );
-    controller.dispose();
     if (result == null || !mounted) return;
     final prefs = await SharedPreferences.getInstance();
     if (result.isEmpty) {
@@ -164,28 +148,14 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> showOnlinePeerDialog() async {
-    final controller = TextEditingController();
     final id = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('New online chat'),
-        content: TextField(
-          controller: controller,
-          decoration: const InputDecoration(labelText: 'Peer device UUID'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
-            child: const Text('Find'),
-          ),
-        ],
+      builder: (ctx) => const OnlineTextInputDialog(
+        title: 'New online chat',
+        decoration: InputDecoration(labelText: 'Peer device UUID'),
+        actionLabel: 'Find',
       ),
     );
-    controller.dispose();
     if (id == null || id.isEmpty || !mounted) return;
     try {
       final key = await online.publicKeyFor(id);
