@@ -12,11 +12,7 @@ void main() {
       icon: Icons.schedule_outlined,
     ),
     (status: 'sent', label: 'Sent', icon: Icons.check),
-    (
-      status: 'forwarded',
-      label: 'Forwarded to next device',
-      icon: Icons.alt_route,
-    ),
+    (status: 'forwarded', label: 'Forwarded to next device', icon: Icons.check),
     (status: 'delivered', label: 'Delivered', icon: Icons.done_all),
     (status: 'read', label: 'Read by recipient', icon: Icons.done_all),
     (status: 'failed', label: 'Failed to send', icon: Icons.error_outline),

@@ -16,6 +16,15 @@ class Message {
   final DateTime? lastAttemptAt;
   final DateTime expiresAt;
 
+  // Terminal failure and expiry are deliberately excluded from progression.
+  static const Map<String, int> statusRanks = {
+    'pending': -1,
+    'sent': 0,
+    'forwarded': 1,
+    'delivered': 2,
+    'read': 3,
+  };
+
   static const Duration defaultTtl = Duration(hours: 24);
 
   static const String legacyEncryptionVersion = 'legacy-demo-key';

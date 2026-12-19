@@ -570,12 +570,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
 
     if (index != -1) {
-      const statusRanks = {
-        'pending': 0,
-        'forwarded': 1,
-        'delivered': 2,
-        'read': 3,
-      };
+      const statusRanks = Message.statusRanks;
 
       final currentRank = statusRanks[conversationMessages[index].status];
 
@@ -715,6 +710,30 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  // A successful socket write is not proof of delivery. Keep the message
+  // retryable until the authenticated hop acknowledgement arrives.
+  Future<void> markPacketSent(String messageId, String peerId) async {
+    await DatabaseHelper.instance.updateMessageStatus(messageId, 'sent');
+    final stored = await DatabaseHelper.instance.getMessageById(messageId);
+    if (mounted && stored != null) {
+      final index = conversationMessages.indexWhere((m) => m.id == messageId);
+      if (index >= 0) {
+        setState(() {
+          conversationMessages[index] = conversationMessages[index].copyWith(
+            status: stored.status,
+          );
+        });
+      }
+    }
+    await networkLogger.log(
+      eventType: NetworkLogEventTypes.queueSent,
+      deviceId: localDeviceId,
+      messageId: messageId,
+      peerId: peerId,
+      details: 'Socket write completed; awaiting acknowledgement',
+    );
+  }
+
   Future<void> forwardMessagesToPeer(String address) async {
     if (!connectedAddresses.contains(address)) {
       return;
@@ -802,6 +821,7 @@ class _HomeScreenState extends State<HomeScreen> {
         );
 
         if (success) {
+          await markPacketSent(message.id, peerId);
           networkLogger.log(
             eventType: isOriginalSender ? 'SEND' : 'FORWARD',
             deviceId: localDeviceId,
@@ -1128,6 +1148,17 @@ class _HomeScreenState extends State<HomeScreen> {
                 localDeviceId: localDeviceId,
                 peerId: peerId,
               );
+          await networkLogger.log(
+            eventType: authenticated
+                ? NetworkLogEventTypes.ackVerified
+                : NetworkLogEventTypes.ackRejected,
+            deviceId: localDeviceId,
+            messageId: messageId,
+            peerId: peerId,
+            details: authenticated
+                ? 'Hop acknowledgement verified'
+                : 'Hop acknowledgement authentication failed',
+          );
           if (authenticated) {
             await handleAck(messageId, senderDeviceId, senderAddress);
           } else {
@@ -1224,12 +1255,7 @@ class _HomeScreenState extends State<HomeScreen> {
           );
 
           if (index != -1) {
-            const statusRanks = {
-              'pending': 0,
-              'forwarded': 1,
-              'delivered': 2,
-              'read': 3,
-            };
+            const statusRanks = Message.statusRanks;
 
             final currentRank =
                 statusRanks[conversationMessages[index].status] ?? -1;
@@ -2095,6 +2121,10 @@ class _HomeScreenState extends State<HomeScreen> {
         } finally {
           forwardingMessageIds.remove(message.id);
         }
+      }
+
+      if (success) {
+        await markPacketSent(message.id, peerId);
       }
 
       if (!mounted) return;

@@ -537,12 +537,7 @@ class DatabaseHelper {
         return null;
       }
 
-      const statusRanks = {
-        'pending': 0,
-        'forwarded': 1,
-        'delivered': 2,
-        'read': 3,
-      };
+      const statusRanks = Message.statusRanks;
 
       final currentRank = statusRanks[message.status];
 
@@ -682,12 +677,7 @@ class DatabaseHelper {
   }
 
   Future<void> updateMessageStatus(String messageId, String status) async {
-    const statusRanks = {
-      'pending': 0,
-      'forwarded': 1,
-      'delivered': 2,
-      'read': 3,
-    };
+    const statusRanks = Message.statusRanks;
 
     final newRank = statusRanks[status];
 
@@ -704,7 +694,8 @@ class DatabaseHelper {
         id = ?
         AND (
           CASE status
-            WHEN 'pending' THEN 0
+            WHEN 'pending' THEN -1
+            WHEN 'sent' THEN 0
             WHEN 'forwarded' THEN 1
             WHEN 'delivered' THEN 2
             WHEN 'read' THEN 3
@@ -731,8 +722,8 @@ class DatabaseHelper {
     final db = await database;
     final rows = await db.query(
       'messages',
-      where: 'status = ? AND expires_at > ?',
-      whereArgs: ['pending', now.toUtc().toIso8601String()],
+      where: 'status IN (?, ?) AND expires_at > ?',
+      whereArgs: ['pending', 'sent', now.toUtc().toIso8601String()],
       orderBy: 'created_at ASC',
     );
     return rows.map(Message.fromMap).toList();
@@ -747,9 +738,9 @@ class DatabaseHelper {
       '''
       UPDATE messages
       SET retry_count = retry_count + 1, last_attempt_at = ?
-      WHERE id = ? AND status = ?
+      WHERE id = ? AND status IN (?, ?)
       ''',
-      [attemptedAt.toUtc().toIso8601String(), messageId, 'pending'],
+      [attemptedAt.toUtc().toIso8601String(), messageId, 'pending', 'sent'],
     );
     return updatedRows == 1;
   }
@@ -759,8 +750,13 @@ class DatabaseHelper {
     return db.update(
       'messages',
       {'status': 'expired'},
-      where: 'status IN (?, ?) AND expires_at <= ?',
-      whereArgs: ['pending', 'forwarded', now.toUtc().toIso8601String()],
+      where: 'status IN (?, ?, ?) AND expires_at <= ?',
+      whereArgs: [
+        'pending',
+        'sent',
+        'forwarded',
+        now.toUtc().toIso8601String(),
+      ],
     );
   }
 
@@ -770,9 +766,9 @@ class DatabaseHelper {
       'messages',
       where: '''
         sender_id = ?
-        AND status IN (?, ?)
+        AND status IN (?, ?, ?)
       ''',
-      whereArgs: [localDeviceId, 'pending', 'forwarded'],
+      whereArgs: [localDeviceId, 'pending', 'sent', 'forwarded'],
       orderBy: 'created_at ASC',
     );
     return rows
@@ -789,8 +785,8 @@ class DatabaseHelper {
     await db.update(
       'messages',
       {'encrypted_payload': payload},
-      where: 'id = ? AND status IN (?, ?)',
-      whereArgs: [messageId, 'pending', 'forwarded'],
+      where: 'id = ? AND status IN (?, ?, ?)',
+      whereArgs: [messageId, 'pending', 'sent', 'forwarded'],
     );
   }
 
@@ -799,8 +795,8 @@ class DatabaseHelper {
     await db.update(
       'messages',
       {'status': 'failed'},
-      where: 'id = ? AND status IN (?, ?)',
-      whereArgs: [messageId, 'pending', 'forwarded'],
+      where: 'id = ? AND status IN (?, ?, ?)',
+      whereArgs: [messageId, 'pending', 'sent', 'forwarded'],
     );
   }
 

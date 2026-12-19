@@ -10,6 +10,9 @@ class NetworkLogEventTypes {
   static const queueEnqueued = 'QUEUE_ENQUEUED';
   static const queueWaiting = 'QUEUE_WAITING';
   static const queueRetry = 'QUEUE_RETRY';
+  static const queueSent = 'QUEUE_SENT';
+  static const ackRejected = 'ACK_REJECTED';
+  static const ackVerified = 'ACK_VERIFIED';
   static const queueExpired = 'QUEUE_EXPIRED';
 }
 
