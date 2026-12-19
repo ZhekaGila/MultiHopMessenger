@@ -45,6 +45,9 @@ class _NetworkLogsScreenState extends State<NetworkLogsScreen> {
     NetworkLogEventTypes.queueSent,
     NetworkLogEventTypes.ackRejected,
     NetworkLogEventTypes.ackVerified,
+    NetworkLogEventTypes.routingSent,
+    NetworkLogEventTypes.routingFailed,
+    NetworkLogEventTypes.storageCleanup,
     NetworkLogEventTypes.queueExpired,
   ];
 

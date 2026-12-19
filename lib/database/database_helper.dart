@@ -3,6 +3,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../models/network_log.dart';
 import '../models/message.dart';
+import '../models/forwarding_policy.dart';
 import '../models/receipt.dart';
 
 class DatabaseHelper {
@@ -122,6 +123,17 @@ class DatabaseHelper {
     ''');
   }
 
+  static Future<void> _createRoutingTables(Database db) async {
+    await db.execute("""
+      CREATE TABLE forwarding_transfers (
+        message_id TEXT NOT NULL, peer_id TEXT NOT NULL,
+        tokens INTEGER NOT NULL, attempts INTEGER NOT NULL,
+        last_attempt_at TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (message_id, peer_id)
+      )
+    """);
+  }
+
   Future<Database> get database async {
     if (_database != null) return _database!;
 
@@ -130,7 +142,7 @@ class DatabaseHelper {
 
     _database = await openDatabase(
       path,
-      version: 8,
+      version: 9,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE messages (
@@ -145,7 +157,9 @@ class DatabaseHelper {
             hop_count INTEGER NOT NULL DEFAULT 0,
             retry_count INTEGER NOT NULL DEFAULT 0,
             last_attempt_at TEXT,
-            expires_at TEXT NOT NULL
+            expires_at TEXT NOT NULL,
+            forwarding_policy TEXT NOT NULL DEFAULT 'direct',
+            copy_tokens INTEGER NOT NULL DEFAULT 1
           )
         ''');
 
@@ -162,8 +176,19 @@ class DatabaseHelper {
         await _createNetworkLogsTable(db);
         await _createReceiptsTable(db);
         await _createDevicePublicKeysTable(db);
+        await _createRoutingTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 9) {
+          await db.execute(
+            "ALTER TABLE messages ADD COLUMN forwarding_policy TEXT NOT NULL DEFAULT 'direct'",
+          );
+          await db.execute(
+            "ALTER TABLE messages ADD COLUMN copy_tokens INTEGER NOT NULL DEFAULT 1",
+          );
+          await _createRoutingTables(db);
+        }
+
         if (oldVersion < 2) {
           await _createNetworkLogsTable(db);
         }
@@ -722,11 +747,129 @@ class DatabaseHelper {
     final db = await database;
     final rows = await db.query(
       'messages',
-      where: 'status IN (?, ?) AND expires_at > ?',
-      whereArgs: ['pending', 'sent', now.toUtc().toIso8601String()],
+      where: "(status IN ('pending', 'sent') OR (status = 'forwarded' AND forwarding_policy != 'direct')) AND expires_at > ?",
+      whereArgs: [now.toUtc().toIso8601String()],
       orderBy: 'created_at ASC',
     );
     return rows.map(Message.fromMap).toList();
+  }
+
+  /// Reserve once per peer. Retries reuse the same grant after a restart.
+  Future<int?> reserveTransfer(
+    Message message,
+    String peerId,
+    DateTime now,
+  ) async {
+    final db = await database;
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'messages',
+        where: 'id = ?',
+        whereArgs: [message.id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final current = Message.fromMap(rows.first);
+      if (!current.expiresAt.isAfter(now) ||
+          !['pending', 'sent', 'forwarded'].contains(current.status)) {
+        return null;
+      }
+      final transfers = await txn.query(
+        'forwarding_transfers',
+        where: 'message_id = ? AND peer_id = ?',
+        whereArgs: [message.id, peerId],
+      );
+      if (transfers.isNotEmpty) {
+        final transfer = transfers.first;
+        if (transfer['acknowledged'] == 1) return null;
+        final attempts = transfer['attempts'] as int;
+        final last = DateTime.parse(transfer['last_attempt_at'] as String);
+        final delay = Duration(
+          seconds: (5 * (1 << (attempts - 1).clamp(0, 6).toInt()))
+              .clamp(5, 300)
+              .toInt(),
+        );
+        if (now.difference(last) < delay) return null;
+        await txn.update(
+          'forwarding_transfers',
+          {
+            'attempts': attempts + 1,
+            'last_attempt_at': now.toUtc().toIso8601String(),
+          },
+          where: 'message_id = ? AND peer_id = ?',
+          whereArgs: [message.id, peerId],
+        );
+        return transfer['tokens'] as int;
+      }
+      final destination = peerId == current.receiverId;
+      final grant = current.forwardingPolicy.grant(
+        tokens: current.copyTokens,
+        destination: destination,
+      );
+      if (grant == 0) return null;
+      if (current.forwardingPolicy == ForwardingPolicy.binarySprayAndWait &&
+          !destination) {
+        await txn.update(
+          'messages',
+          {'copy_tokens': current.copyTokens - grant},
+          where: 'id = ?',
+          whereArgs: [message.id],
+        );
+      }
+      await txn.insert('forwarding_transfers', {
+        'message_id': message.id,
+        'peer_id': peerId,
+        'tokens': grant,
+        'attempts': 1,
+        'last_attempt_at': now.toUtc().toIso8601String(),
+        'acknowledged': 0,
+      });
+      return grant;
+    });
+  }
+
+  Future<bool> acknowledgeTransfer(String messageId, String peerId) async {
+    final db = await database;
+    final count = await db.update(
+      'forwarding_transfers',
+      {'acknowledged': 1},
+      where: 'message_id = ? AND peer_id = ?',
+      whereArgs: [messageId, peerId],
+    );
+    return count > 0;
+  }
+
+  /// Preserve conversation history. Remove expired relay copies and old diagnostics.
+  Future<int> cleanExpiredData(String localId, DateTime now) async {
+    if (localId.isEmpty) return 0;
+    final db = await database;
+    return db.transaction((txn) async {
+      final cutoff = now.toUtc().toIso8601String();
+      await txn.rawDelete(
+        'DELETE FROM forwarding_transfers WHERE message_id IN (SELECT id FROM messages WHERE expires_at <= ?)',
+        [cutoff],
+      );
+      final removed = await txn.delete(
+        'messages',
+        where: 'expires_at <= ? AND sender_id != ? AND receiver_id != ?',
+        whereArgs: [cutoff, localId, localId],
+      );
+      final logCutoff = now
+          .toUtc()
+          .subtract(const Duration(days: 7))
+          .toIso8601String();
+      await txn.delete(
+        'network_logs',
+        where: 'timestamp < ?',
+        whereArgs: [logCutoff],
+      );
+      await txn.delete(
+        'receipts',
+        where: 'created_at < ?',
+        whereArgs: [logCutoff],
+      );
+      return removed;
+    });
   }
 
   Future<bool> recordMessageAttempt(

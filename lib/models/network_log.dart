@@ -13,6 +13,9 @@ class NetworkLogEventTypes {
   static const queueSent = 'QUEUE_SENT';
   static const ackRejected = 'ACK_REJECTED';
   static const ackVerified = 'ACK_VERIFIED';
+  static const routingSent = 'ROUTING_SENT';
+  static const routingFailed = 'ROUTING_FAILED';
+  static const storageCleanup = 'STORAGE_CLEANUP';
   static const queueExpired = 'QUEUE_EXPIRED';
 }
 

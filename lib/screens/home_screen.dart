@@ -70,6 +70,25 @@ class _HomeScreenState extends State<HomeScreen> {
 
   final Map<String, Set<String>> receiptAckExpectedPeers = {};
 
+  ForwardingPolicy selectedPolicy = ForwardingPolicy.direct;
+  DateTime? lastCleanupAt;
+
+  Future<void> loadForwardingPolicy() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(
+      () => selectedPolicy = ForwardingPolicy.parse(
+        prefs.getString('forwarding_policy'),
+      ),
+    );
+  }
+
+  Future<void> selectForwardingPolicy(ForwardingPolicy policy) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('forwarding_policy', policy.name);
+    if (mounted) setState(() => selectedPolicy = policy);
+  }
+
   Timer? receiptRetryTimer;
 
   Timer? messageRetryTimer;
@@ -95,6 +114,7 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
 
     initializeDeviceIdentity();
+    unawaited(loadForwardingPolicy());
 
     loadConnectedDevices();
 
@@ -536,6 +556,14 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
+    if (message.forwardingPolicy != ForwardingPolicy.direct) {
+      final knownTransfer = await DatabaseHelper.instance.acknowledgeTransfer(
+        messageId,
+        senderDeviceId,
+      );
+      if (!knownTransfer) return;
+    }
+
     // A hop ACK only confirms that this adjacent device received the packet.
     // Only an authenticated end-to-end receipt may mark it delivered.
     const newStatus = 'forwarded';
@@ -734,6 +762,47 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> forwardResearchMessage(
+    Message message,
+    String address,
+    String peerId,
+  ) async {
+    if (peerId == localDeviceId || peerId == message.senderId) return;
+    final hops = message.senderId == localDeviceId
+        ? message.hopCount
+        : message.hopCount + 1;
+    if (hops > maxHopCount) return;
+    final database = DatabaseHelper.instance;
+    // Hop acknowledgements require a verified adjacent peer.
+    if (await database.getVerifiedDevicePublicKey(peerId) == null) return;
+    if (!forwardingMessageIds.add(message.id)) return;
+    try {
+      final grant = await database.reserveTransfer(
+        message,
+        peerId,
+        DateTime.now().toUtc(),
+      );
+      if (grant == null) return;
+      final packet = message
+          .copyWith(hopCount: hops, copyTokens: grant)
+          .toWireJson();
+      final sent = await sendPacketToDevice(address, packet);
+      if (sent) {
+        await markPacketSent(message.id, peerId);
+      }
+      await networkLogger.log(
+        eventType: sent ? NetworkLogEventTypes.routingSent : NetworkLogEventTypes.routingFailed,
+        deviceId: localDeviceId,
+        messageId: message.id,
+        peerId: peerId,
+        hopCount: hops,
+        details: '${message.forwardingPolicy.name}, grant=$grant',
+      );
+    } finally {
+      forwardingMessageIds.remove(message.id);
+    }
+  }
+
   Future<void> forwardMessagesToPeer(String address) async {
     if (!connectedAddresses.contains(address)) {
       return;
@@ -775,6 +844,11 @@ class _HomeScreenState extends State<HomeScreen> {
           await DatabaseHelper.instance.markMessageFailed(message.id);
           debugPrint('Legacy relay message discarded: ${message.id}');
         }
+        continue;
+      }
+
+      if (message.forwardingPolicy != ForwardingPolicy.direct) {
+        await forwardResearchMessage(message, address, peerId);
         continue;
       }
 
@@ -892,6 +966,20 @@ class _HomeScreenState extends State<HomeScreen> {
           eventType: NetworkLogEventTypes.queueExpired,
           deviceId: localDeviceId,
           details: '$expiredCount overdue message(s) expired',
+        );
+      }
+      final now = DateTime.now().toUtc();
+      if (lastCleanupAt == null ||
+          now.difference(lastCleanupAt!) >= const Duration(hours: 1)) {
+        final removed = await DatabaseHelper.instance.cleanExpiredData(
+          localDeviceId,
+          now,
+        );
+        lastCleanupAt = now;
+        await networkLogger.log(
+          eventType: NetworkLogEventTypes.storageCleanup,
+          deviceId: localDeviceId,
+          details: '$removed expired relay copies removed',
         );
       }
       await migrateLegacyOutgoingMessages();
@@ -1171,6 +1259,16 @@ class _HomeScreenState extends State<HomeScreen> {
 
       if (packetType == 'chat') {
         final message = Message.fromWireJson(raw);
+        final now = DateTime.now().toUtc();
+        if (!message.expiresAt.isAfter(now) ||
+            message.createdAt.toUtc().isAfter(
+              now.add(const Duration(minutes: 5)),
+            ) ||
+            message.hopCount < 0 ||
+            message.hopCount > maxHopCount) {
+          debugPrint('Expired or invalid chat packet rejected');
+          return;
+        }
 
         if (message.receiverId == localDeviceId) {
           saveReceivedJsonMessage(message, senderAddress);
@@ -1697,6 +1795,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
       debugPrint('Relay message saved: ${message.id}');
 
+      if (message.forwardingPolicy != ForwardingPolicy.direct) {
+        for (final address in List<String>.from(connectedAddresses)) {
+          if (address != senderAddress) await forwardMessagesToPeer(address);
+        }
+        return;
+      }
+
       final nextHopAddress = findNextHopAddress(message.receiverId);
 
       if (nextHopAddress == null) {
@@ -2050,6 +2155,7 @@ class _HomeScreenState extends State<HomeScreen> {
         senderId: localDeviceId,
         receiverId: peerId,
         text: text,
+        forwardingPolicy: selectedPolicy,
       );
 
       final encryptedPayload = await encryptOutgoingMessage(
@@ -2085,6 +2191,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
         status = 'Message saved';
       });
+
+      if (message.forwardingPolicy != ForwardingPolicy.direct) {
+        await retryPendingMessages();
+        await loadConversations();
+        return;
+      }
 
       final nextHopAddress = findNextHopAddress(peerId);
 
