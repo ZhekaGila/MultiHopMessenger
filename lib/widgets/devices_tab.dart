@@ -51,6 +51,54 @@ extension _DevicesTabBuilder on _HomeScreenState {
             style: const TextStyle(color: meshTextMuted, fontSize: 12),
           ),
         ],
+        const SizedBox(height: 12),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.cloud_outlined),
+            title: const Text('Online mailbox'),
+            subtitle: Text(onlineStatus),
+            trailing: TextButton(
+              onPressed: showOnlineSettings,
+              child: const Text('Settings'),
+            ),
+          ),
+        ),
+        if (online.isConnected)
+          OutlinedButton.icon(
+            onPressed: showOnlinePeerDialog,
+            icon: const Icon(Icons.person_add),
+            label: const Text('New online chat'),
+          ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: DropdownButtonFormField<ForwardingPolicy>(
+              key: ValueKey(selectedPolicy),
+              initialValue: selectedPolicy,
+              decoration: const InputDecoration(
+                labelText: 'Forwarding strategy',
+              ),
+              items: const [
+                DropdownMenuItem(
+                  value: ForwardingPolicy.direct,
+                  child: Text('Direct route'),
+                ),
+                DropdownMenuItem(
+                  value: ForwardingPolicy.epidemic,
+                  child: Text('Epidemic'),
+                ),
+                DropdownMenuItem(
+                  value: ForwardingPolicy.binarySprayAndWait,
+                  child: Text('Binary Spray-and-Wait (8 copies)'),
+                ),
+              ],
+              onChanged: (value) {
+                if (value != null) unawaited(selectForwardingPolicy(value));
+              },
+            ),
+          ),
+        ),
         const SizedBox(height: 20),
         _deviceSectionTitle('Bluetooth'),
         const SizedBox(height: 8),

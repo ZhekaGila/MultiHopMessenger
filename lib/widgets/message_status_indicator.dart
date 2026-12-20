@@ -22,7 +22,7 @@ class MessageStatusIndicator extends StatelessWidget {
       ),
       'sent' => (icon: Icons.check, label: 'Sent', color: baseColor),
       'forwarded' => (
-        icon: Icons.alt_route,
+        icon: Icons.check,
         label: 'Forwarded to next device',
         color: baseColor,
       ),

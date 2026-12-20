@@ -72,8 +72,8 @@ The following distinction is important for the first pre-defense: **implemented 
 | Preliminary relay-message storage, duplicate-ID handling, hop-count limit | **Partially implemented** | Message insertion and forwarding handlers in lib/main.dart |
 | Persistent offline queue and message retries | **Implemented in code; device-level validation required** | Exponential backoff, retry state in SQLite, and 24-hour message TTL |
 | General multi-hop forwarding through arbitrary available relays | **Not yet verified / incomplete** | Current forwarding is primarily destination-ID driven |
-| Epidemic forwarding | **Planned for research comparison** | No complete policy implementation confirmed in this snapshot |
-| Binary Spray-and-Wait forwarding | **Planned for research comparison** | No copy-token algorithm confirmed in this snapshot |
+| Epidemic forwarding | **Implemented in source; device validation required** | Select in Devices; per-peer transfers stored in SQLite |
+| Binary Spray-and-Wait forwarding | **Implemented in source; device validation required** | 8 initial tokens, persisted per-peer grants |
 | Message status updates | **Implemented in code; device-level validation required** | Hop ACK sets `forwarded`; authenticated end-recipient receipts set `delivered` / `read`; expired and failed states are surfaced |
 | Structured experimental event logs and metric export | **Planned** | Needed for reproducible evaluation |
 | End-to-end message encryption | **Implemented in source code; device-level validation still required** | X25519 + HKDF-SHA256 + AES-256-GCM; relays forward ciphertext and cannot decrypt message bodies |
@@ -189,7 +189,7 @@ Planned primary measures:
 - **Forwarding overhead** = counted device-to-device transmission attempts / successfully delivered messages, with retransmission counting defined in the experiment protocol.
 - **Hop count** = number of wireless transfers on the successful delivery path.
 
-**Experimental results are not included in this README.** The final policy comparison requires tested implementations of Epidemic and Binary Spray-and-Wait, repeatable conditions, and anonymized event logs.
+**Experimental results are not included in this README.** The final policy comparison requires device validation of Epidemic and Binary Spray-and-Wait, repeatable conditions, and anonymized event logs.
 
 ### Existing checks
 
@@ -244,3 +244,56 @@ Individual contributions should be visible through identifiable commits and link
 ---
 
 **Academic research prototype - work in progress.** All feature claims and performance conclusions should be supported by source code, reproducible demonstrations, and experimental evidence.
+
+### Forwarding experiments and storage cleanup
+
+On the Devices tab, select Direct route, Epidemic, or Binary Spray-and-Wait
+before creating a message. The choice is stored per message and propagated to
+relays. Binary Spray-and-Wait starts with 8 copies, splits the remaining
+tokens between peers, and sends directly to the destination when only one
+token remains. Epidemic attempts each connected peer once per message, with
+retries until its authenticated hop ACK arrives. Adjacent peers must have
+verified keys for research forwarding. All participating devices should run
+the same build.
+
+The 24-hour lifetime is based on creation time. Hourly cleanup removes expired
+relay copies and their transfer records, and removes logs and receipts older
+than seven days. Local conversation history is retained. Token reservations
+are persisted before transmission and reused on retry. If a peer never
+acknowledges, reserved tokens can remain unavailable to other peers.
+
+These policies are intended for controlled experiments with trusted relays.
+Forwarding policy and token metadata are not authenticated by the message
+encryption. Delivery receipts still use the existing route-based forwarding
+mechanism. Validate multi-device contacts, restarts and receipt delivery on
+physical phones before reporting experimental results.
+
+### Optional online mailbox
+
+The Android app can send direct encrypted messages over an HTTPS mailbox.
+The self-hosted server stores ciphertext and delivery/read receipts in SQLite.
+It requires Python 3.9 or newer and an HTTPS reverse proxy with a trusted
+certificate. This is a research server and has no production abuse protection,
+account recovery, push notifications, or background delivery when the app is
+closed.
+
+Start the server on a machine you control:
+
+```bash
+python3 server/online_server.py --host 127.0.0.1 --port 8080 --database mailbox.sqlite3
+```
+
+Configure your HTTPS reverse proxy to forward requests to port 8080. Do not
+expose the Python HTTP listener directly to the Internet. For each phone,
+open **Devices → Online mailbox → Settings** and enter the same HTTPS origin.
+Both phones must connect once to register. Copy each device UUID from
+**This device**, then use **New online chat** on each phone to look up the
+other UUID. Compare the fingerprints over a trusted channel and confirm on
+both phones. Direct messages then queue locally and synchronize while the app
+is open. The server does not receive plaintext message bodies. It can see
+device IDs, public keys, timestamps and traffic metadata.
+
+The online channel is used for Direct route messages only. Epidemic and
+Binary Spray-and-Wait remain Bluetooth experiments. Keep the server database
+private and back it up as appropriate. Losing the device's secure storage
+requires a new identity or operator intervention for the server registration.

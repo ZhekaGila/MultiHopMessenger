@@ -70,6 +70,217 @@ class _HomeScreenState extends State<HomeScreen> {
 
   final Map<String, Set<String>> receiptAckExpectedPeers = {};
 
+  ForwardingPolicy selectedPolicy = ForwardingPolicy.direct;
+  DateTime? lastCleanupAt;
+
+  Future<void> loadForwardingPolicy() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(
+      () => selectedPolicy = ForwardingPolicy.parse(
+        prefs.getString('forwarding_policy'),
+      ),
+    );
+  }
+
+  Future<void> selectForwardingPolicy(ForwardingPolicy policy) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('forwarding_policy', policy.name);
+    if (mounted) setState(() => selectedPolicy = policy);
+  }
+
+  static const onlineUrlPreference = 'online_mailbox_url';
+  final online = OnlineMessagingService.instance;
+  String? onlineUrl;
+  bool onlineSyncing = false;
+  DateTime? lastOnlineConnectAttempt;
+  String onlineStatus = 'Disabled';
+
+  Future<void> loadOnlineSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() => onlineUrl = prefs.getString(onlineUrlPreference));
+    if (onlineUrl != null) unawaited(syncOnline());
+  }
+
+  Future<void> showOnlineSettings() async {
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => OnlineTextInputDialog(
+        title: 'Online mailbox',
+        initialText: onlineUrl ?? '',
+        decoration: const InputDecoration(
+          labelText: 'HTTPS server address',
+          hintText: 'https://messenger.example.org',
+        ),
+        actionLabel: 'Connect',
+        allowDisable: true,
+      ),
+    );
+    if (result == null || !mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    if (result.isEmpty) {
+      online.disconnect();
+      await prefs.remove(onlineUrlPreference);
+      if (mounted) {
+        setState(() {
+          onlineUrl = null;
+          onlineStatus = 'Disabled';
+        });
+      }
+      return;
+    }
+    try {
+      final url = OnlineMessagingService.validateServer(result).toString();
+      await prefs.setString(onlineUrlPreference, url);
+      online.disconnect();
+      lastOnlineConnectAttempt = null;
+      if (mounted) {
+        setState(() {
+          onlineUrl = url;
+          onlineStatus = 'Connecting';
+        });
+      }
+      await syncOnline();
+    } catch (error) {
+      if (mounted) setState(() => onlineStatus = 'Connection failed: $error');
+    }
+  }
+
+  Future<void> showOnlinePeerDialog() async {
+    final id = await showDialog<String>(
+      context: context,
+      builder: (ctx) => const OnlineTextInputDialog(
+        title: 'New online chat',
+        decoration: InputDecoration(labelText: 'Peer device UUID'),
+        actionLabel: 'Find',
+      ),
+    );
+    if (id == null || id.isEmpty || !mounted) return;
+    try {
+      final key = await online.publicKeyFor(id);
+      if (!await rememberPeerPublicKey(id, key)) {
+        throw StateError('Conflicting or invalid key');
+      }
+      await openConversation(id);
+      if (mounted) await showPeerSecurityDialog(id);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Peer lookup failed: $error')));
+      }
+    }
+  }
+
+  Future<void> syncOnline() async {
+    final url = onlineUrl;
+    if (!mounted || localDeviceId.isEmpty || url == null || onlineSyncing) {
+      return;
+    }
+    onlineSyncing = true;
+    try {
+      if (!online.isConnected) {
+        final now = DateTime.now().toUtc();
+        if (lastOnlineConnectAttempt != null &&
+            now.difference(lastOnlineConnectAttempt!) <
+                const Duration(seconds: 15)) {
+          return;
+        }
+        lastOnlineConnectAttempt = now;
+        await online.connect(url, localDeviceId);
+      }
+      if (!mounted || onlineUrl != url) {
+        online.disconnect();
+        return;
+      }
+      if (onlineStatus != 'Connected') {
+        setState(() => onlineStatus = 'Connected');
+      }
+      final db = DatabaseHelper.instance;
+      for (final item in await online.inbox()) {
+        try {
+          final id = item['id'] as String;
+          final envelope = item['envelope'] as Map<String, dynamic>;
+          final packet = envelope['packet'] as Map<String, dynamic>;
+          var processed = false;
+          if (envelope['kind'] == 'chat') {
+            final message = Message.fromWireJson(jsonEncode(packet));
+            if (message.receiverId != localDeviceId ||
+                !message.expiresAt.isAfter(DateTime.now().toUtc())) {
+              processed = true;
+            } else {
+              processed = await saveReceivedJsonMessage(message, '');
+            }
+          } else if (envelope['kind'] == 'receipt') {
+            final receipt = Receipt.fromJson(packet);
+            if (receipt.receiverId == localDeviceId &&
+                await ReceiptAuthenticationService.instance.verify(
+                  receipt: receipt,
+                  localDeviceId: localDeviceId,
+                )) {
+              final updated = await db.processFinalReceipt(
+                receipt,
+                localDeviceId,
+              );
+              if (updated != null) {
+                processed = true;
+                if (mounted) {
+                  final index = conversationMessages.indexWhere(
+                    (m) => m.id == updated.id,
+                  );
+                  if (index >= 0) {
+                    setState(() => conversationMessages[index] = updated);
+                  }
+                }
+              }
+            }
+          }
+          if (processed) await online.acknowledge(id);
+        } catch (error) {
+          debugPrint('Online inbox item deferred: ${error.runtimeType}');
+        }
+      }
+      for (final message in await db.getOnlinePendingMessages(
+        localDeviceId,
+        DateTime.now().toUtc(),
+      )) {
+        // Keep research forwarding experiments isolated from the online transport.
+        if (message.forwardingPolicy != ForwardingPolicy.direct ||
+            !message.isEndToEndEncrypted) {
+          continue;
+        }
+        try {
+          await online.send('chat', message.toJson());
+          await db.recordOnlineUpload(message.id);
+          await markPacketSent(message.id, message.receiverId);
+        } catch (error) {
+          debugPrint('Online send deferred: ${error.runtimeType}');
+        }
+      }
+      for (final receipt in await db.getPendingReceipts()) {
+        if (receipt.senderId != localDeviceId) continue;
+        final message = await db.getMessageById(receipt.messageId);
+        if (message == null ||
+            message.forwardingPolicy != ForwardingPolicy.direct) {
+          continue;
+        }
+        try {
+          final packet = receipt.toJson()..['hop_count'] = 1;
+          await online.send('receipt', packet);
+          await db.updateReceiptStatus(receipt.id, 'delivered');
+        } catch (error) {
+          debugPrint('Online receipt deferred: ${error.runtimeType}');
+        }
+      }
+    } catch (error) {
+      if (mounted) setState(() => onlineStatus = 'Offline; retrying');
+      debugPrint('Online sync failed: ${error.runtimeType}');
+    } finally {
+      onlineSyncing = false;
+    }
+  }
+
   Timer? receiptRetryTimer;
 
   Timer? messageRetryTimer;
@@ -95,6 +306,8 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
 
     initializeDeviceIdentity();
+    unawaited(loadForwardingPolicy());
+    unawaited(loadOnlineSettings());
 
     loadConnectedDevices();
 
@@ -113,6 +326,7 @@ class _HomeScreenState extends State<HomeScreen> {
     });
     messageRetryTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       unawaited(retryPendingMessages());
+      unawaited(syncOnline());
     });
   }
 
@@ -536,6 +750,14 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
+    if (message.forwardingPolicy != ForwardingPolicy.direct) {
+      final knownTransfer = await DatabaseHelper.instance.acknowledgeTransfer(
+        messageId,
+        senderDeviceId,
+      );
+      if (!knownTransfer) return;
+    }
+
     // A hop ACK only confirms that this adjacent device received the packet.
     // Only an authenticated end-to-end receipt may mark it delivered.
     const newStatus = 'forwarded';
@@ -570,12 +792,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
 
     if (index != -1) {
-      const statusRanks = {
-        'pending': 0,
-        'forwarded': 1,
-        'delivered': 2,
-        'read': 3,
-      };
+      const statusRanks = Message.statusRanks;
 
       final currentRank = statusRanks[conversationMessages[index].status];
 
@@ -635,12 +852,23 @@ class _HomeScreenState extends State<HomeScreen> {
     throw StateError('Unsupported or insecure encryption version');
   }
 
-  Future<void> saveReceivedJsonMessage(
+  Future<bool> saveReceivedJsonMessage(
     Message message,
     String senderAddress,
   ) async {
     try {
       final decryptedText = await decryptIncomingMessage(message);
+
+      final existing = await DatabaseHelper.instance.getMessageById(message.id);
+      if (existing != null) {
+        if (existing.senderId != message.senderId ||
+            existing.receiverId != message.receiverId ||
+            existing.encryptedPayload != message.encryptedPayload) {
+          return false;
+        }
+        await sendAck(message.id, senderAddress);
+        return true;
+      }
 
       final isChatVisible =
           selectedTab == 0 && selectedPeerId == message.senderId;
@@ -682,10 +910,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
       if (!inserted) {
         debugPrint('Duplicate message ignored: ${message.id}');
-        return;
+        return true;
       }
 
-      if (!mounted) return;
+      if (!mounted) return true;
 
       final senderId = savedMessage.senderId;
 
@@ -706,12 +934,81 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       await loadConversations();
+      return true;
     } catch (e) {
-      if (!mounted) return;
+      if (mounted) {
+        setState(() {
+          status = 'Receive error: $e';
+        });
+      }
+      return false;
+    }
+  }
 
-      setState(() {
-        status = 'Receive error: $e';
-      });
+  // A successful socket write is not proof of delivery. Keep the message
+  // retryable until the authenticated hop acknowledgement arrives.
+  Future<void> markPacketSent(String messageId, String peerId) async {
+    await DatabaseHelper.instance.updateMessageStatus(messageId, 'sent');
+    final stored = await DatabaseHelper.instance.getMessageById(messageId);
+    if (mounted && stored != null) {
+      final index = conversationMessages.indexWhere((m) => m.id == messageId);
+      if (index >= 0) {
+        setState(() {
+          conversationMessages[index] = conversationMessages[index].copyWith(
+            status: stored.status,
+          );
+        });
+      }
+    }
+    await networkLogger.log(
+      eventType: NetworkLogEventTypes.queueSent,
+      deviceId: localDeviceId,
+      messageId: messageId,
+      peerId: peerId,
+      details: 'Transport accepted; awaiting acknowledgement',
+    );
+  }
+
+  Future<void> forwardResearchMessage(
+    Message message,
+    String address,
+    String peerId,
+  ) async {
+    if (peerId == localDeviceId || peerId == message.senderId) return;
+    final hops = message.senderId == localDeviceId
+        ? message.hopCount
+        : message.hopCount + 1;
+    if (hops > maxHopCount) return;
+    final database = DatabaseHelper.instance;
+    // Hop acknowledgements require a verified adjacent peer.
+    if (await database.getVerifiedDevicePublicKey(peerId) == null) return;
+    if (!forwardingMessageIds.add(message.id)) return;
+    try {
+      final grant = await database.reserveTransfer(
+        message,
+        peerId,
+        DateTime.now().toUtc(),
+      );
+      if (grant == null) return;
+      final packet = message
+          .copyWith(hopCount: hops, copyTokens: grant)
+          .toWireJson();
+      final sent = await sendPacketToDevice(address, packet);
+      if (sent) {
+        await markPacketSent(message.id, peerId);
+      }
+      await networkLogger.log(
+        eventType: sent
+            ? NetworkLogEventTypes.routingSent
+            : NetworkLogEventTypes.routingFailed,
+        deviceId: localDeviceId,
+        messageId: message.id,
+        peerId: peerId,
+        hopCount: hops,
+        details: '${message.forwardingPolicy.name}, grant=$grant',
+      );
+    } finally {
+      forwardingMessageIds.remove(message.id);
     }
   }
 
@@ -759,6 +1056,11 @@ class _HomeScreenState extends State<HomeScreen> {
         continue;
       }
 
+      if (message.forwardingPolicy != ForwardingPolicy.direct) {
+        await forwardResearchMessage(message, address, peerId);
+        continue;
+      }
+
       if (!message.isRetryDue(now)) continue;
 
       final nextHopCount = isOriginalSender
@@ -802,6 +1104,7 @@ class _HomeScreenState extends State<HomeScreen> {
         );
 
         if (success) {
+          await markPacketSent(message.id, peerId);
           networkLogger.log(
             eventType: isOriginalSender ? 'SEND' : 'FORWARD',
             deviceId: localDeviceId,
@@ -872,6 +1175,20 @@ class _HomeScreenState extends State<HomeScreen> {
           eventType: NetworkLogEventTypes.queueExpired,
           deviceId: localDeviceId,
           details: '$expiredCount overdue message(s) expired',
+        );
+      }
+      final now = DateTime.now().toUtc();
+      if (lastCleanupAt == null ||
+          now.difference(lastCleanupAt!) >= const Duration(hours: 1)) {
+        final removed = await DatabaseHelper.instance.cleanExpiredData(
+          localDeviceId,
+          now,
+        );
+        lastCleanupAt = now;
+        await networkLogger.log(
+          eventType: NetworkLogEventTypes.storageCleanup,
+          deviceId: localDeviceId,
+          details: '$removed expired relay copies removed',
         );
       }
       await migrateLegacyOutgoingMessages();
@@ -1128,6 +1445,17 @@ class _HomeScreenState extends State<HomeScreen> {
                 localDeviceId: localDeviceId,
                 peerId: peerId,
               );
+          await networkLogger.log(
+            eventType: authenticated
+                ? NetworkLogEventTypes.ackVerified
+                : NetworkLogEventTypes.ackRejected,
+            deviceId: localDeviceId,
+            messageId: messageId,
+            peerId: peerId,
+            details: authenticated
+                ? 'Hop acknowledgement verified'
+                : 'Hop acknowledgement authentication failed',
+          );
           if (authenticated) {
             await handleAck(messageId, senderDeviceId, senderAddress);
           } else {
@@ -1140,6 +1468,16 @@ class _HomeScreenState extends State<HomeScreen> {
 
       if (packetType == 'chat') {
         final message = Message.fromWireJson(raw);
+        final now = DateTime.now().toUtc();
+        if (!message.expiresAt.isAfter(now) ||
+            message.createdAt.toUtc().isAfter(
+              now.add(const Duration(minutes: 5)),
+            ) ||
+            message.hopCount < 0 ||
+            message.hopCount > maxHopCount) {
+          debugPrint('Expired or invalid chat packet rejected');
+          return;
+        }
 
         if (message.receiverId == localDeviceId) {
           saveReceivedJsonMessage(message, senderAddress);
@@ -1224,12 +1562,7 @@ class _HomeScreenState extends State<HomeScreen> {
           );
 
           if (index != -1) {
-            const statusRanks = {
-              'pending': 0,
-              'forwarded': 1,
-              'delivered': 2,
-              'read': 3,
-            };
+            const statusRanks = Message.statusRanks;
 
             final currentRank =
                 statusRanks[conversationMessages[index].status] ?? -1;
@@ -1671,6 +2004,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
       debugPrint('Relay message saved: ${message.id}');
 
+      if (message.forwardingPolicy != ForwardingPolicy.direct) {
+        for (final address in List<String>.from(connectedAddresses)) {
+          if (address != senderAddress) await forwardMessagesToPeer(address);
+        }
+        return;
+      }
+
       final nextHopAddress = findNextHopAddress(message.receiverId);
 
       if (nextHopAddress == null) {
@@ -2024,6 +2364,7 @@ class _HomeScreenState extends State<HomeScreen> {
         senderId: localDeviceId,
         receiverId: peerId,
         text: text,
+        forwardingPolicy: selectedPolicy,
       );
 
       final encryptedPayload = await encryptOutgoingMessage(
@@ -2060,7 +2401,23 @@ class _HomeScreenState extends State<HomeScreen> {
         status = 'Message saved';
       });
 
+      if (message.forwardingPolicy == ForwardingPolicy.direct) {
+        unawaited(syncOnline());
+      }
+
+      if (message.forwardingPolicy != ForwardingPolicy.direct) {
+        await retryPendingMessages();
+        await loadConversations();
+        return;
+      }
+
       final nextHopAddress = findNextHopAddress(peerId);
+
+      if (nextHopAddress == null && onlineUrl != null) {
+        if (mounted) setState(() => status = 'Queued for online delivery');
+        await loadConversations();
+        return;
+      }
 
       if (nextHopAddress == null) {
         await networkLogger.log(
@@ -2095,6 +2452,10 @@ class _HomeScreenState extends State<HomeScreen> {
         } finally {
           forwardingMessageIds.remove(message.id);
         }
+      }
+
+      if (success) {
+        await markPacketSent(message.id, peerId);
       }
 
       if (!mounted) return;

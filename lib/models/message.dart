@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:uuid/uuid.dart';
 
+import 'forwarding_policy.dart';
+
 class Message {
   final String id;
   final String senderId;
@@ -15,6 +17,17 @@ class Message {
   final int retryCount;
   final DateTime? lastAttemptAt;
   final DateTime expiresAt;
+  final ForwardingPolicy forwardingPolicy;
+  final int copyTokens;
+
+  // Terminal failure and expiry are deliberately excluded from progression.
+  static const Map<String, int> statusRanks = {
+    'pending': -1,
+    'sent': 0,
+    'forwarded': 1,
+    'delivered': 2,
+    'read': 3,
+  };
 
   static const Duration defaultTtl = Duration(hours: 24);
 
@@ -105,6 +118,8 @@ class Message {
     this.retryCount = 0,
     this.lastAttemptAt,
     DateTime? expiresAt,
+    this.forwardingPolicy = ForwardingPolicy.direct,
+    this.copyTokens = 1,
   }) : expiresAt = expiresAt ?? createdAt.toUtc().add(Message.defaultTtl);
 
   factory Message.create({
@@ -112,6 +127,7 @@ class Message {
     required String receiverId,
     required String text,
     String? encryptedPayload,
+    ForwardingPolicy forwardingPolicy = ForwardingPolicy.direct,
   }) {
     return Message(
       id: Uuid().v4(),
@@ -122,6 +138,10 @@ class Message {
       createdAt: DateTime.now().toUtc(),
       status: 'pending',
       hopCount: 0,
+      forwardingPolicy: forwardingPolicy,
+      copyTokens: forwardingPolicy == ForwardingPolicy.binarySprayAndWait
+          ? ForwardingPolicy.initialCopies
+          : 1,
     );
   }
 
@@ -140,6 +160,8 @@ class Message {
       'text': payload,
       'createdAt': createdAt.toUtc().toIso8601String(),
       'hopCount': hopCount,
+      'forwardingPolicy': forwardingPolicy.name,
+      'copyTokens': copyTokens,
     };
   }
 
@@ -176,7 +198,22 @@ class Message {
       }
     }
 
+    final policy = ForwardingPolicy.parse(data['forwardingPolicy']);
+    if (data.containsKey('forwardingPolicy') &&
+        data['forwardingPolicy'] != policy.name) {
+      throw const FormatException('Unknown forwarding policy');
+    }
+    final tokens = data['copyTokens'] ?? 1;
+    if (tokens is! int ||
+        tokens < 1 ||
+        tokens > ForwardingPolicy.initialCopies ||
+        (policy != ForwardingPolicy.binarySprayAndWait && tokens != 1)) {
+      throw const FormatException('Invalid copy token count');
+    }
+
     return Message(
+      forwardingPolicy: policy,
+      copyTokens: tokens,
       id: data['id'] as String,
       senderId: data['senderId'] as String,
       receiverId: data['receiverId'] as String,
@@ -202,11 +239,15 @@ class Message {
       'retry_count': retryCount,
       'last_attempt_at': lastAttemptAt?.toUtc().toIso8601String(),
       'expires_at': expiresAt.toUtc().toIso8601String(),
+      'forwarding_policy': forwardingPolicy.name,
+      'copy_tokens': copyTokens,
     };
   }
 
   factory Message.fromMap(Map<String, Object?> map) {
     return Message(
+      forwardingPolicy: ForwardingPolicy.parse(map['forwarding_policy']),
+      copyTokens: map['copy_tokens'] as int? ?? 1,
       id: map['id'] as String,
       senderId: map['sender_id'] as String,
       receiverId: map['receiver_id'] as String,
@@ -235,8 +276,11 @@ class Message {
     int? retryCount,
     DateTime? lastAttemptAt,
     DateTime? expiresAt,
+    int? copyTokens,
   }) {
     return Message(
+      forwardingPolicy: forwardingPolicy,
+      copyTokens: copyTokens ?? this.copyTokens,
       id: id,
       senderId: senderId,
       receiverId: receiverId,
