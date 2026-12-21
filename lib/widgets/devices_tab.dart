@@ -154,6 +154,52 @@ extension _DevicesTabBuilder on _HomeScreenState {
           ),
         ),
         const SizedBox(height: 20),
+
+        const SizedBox(height: 20),
+
+        _deviceSectionTitle('Automatic BLE mesh'),
+
+        const SizedBox(height: 8),
+
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: () => startAutomaticDiscovery(),
+                        child: const Text('Start BLE'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: stopAutomaticDiscovery,
+                        child: const Text('Stop BLE'),
+                      ),
+                    ),
+                  ],
+                ),
+                const Divider(),
+                Text('Discovered peers: ${nearbyMeshPeers.length}'),
+                for (final entry in nearbyMeshPeers.entries)
+                  ListTile(
+                    leading: const Icon(Icons.bluetooth),
+                    title: Text(entry.key),
+                    subtitle: Text('RSSI: ${entry.value} dBm'),
+                    trailing: Icon(
+                      connectedAddresses.contains(entry.key)
+                          ? Icons.check_circle
+                          : Icons.bluetooth_searching,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
         _deviceSectionTitle(
           'Nearby devices',
           detail: '${discoveredDevices.length}',

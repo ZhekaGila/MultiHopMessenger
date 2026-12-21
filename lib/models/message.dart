@@ -28,6 +28,9 @@ class Message {
     'delivered': 2,
     'read': 3,
   };
+  final int copiesRemaining;
+
+  static const int defaultCopyBudget = 8;
 
   static const Duration defaultTtl = Duration(hours: 24);
 
@@ -117,6 +120,7 @@ class Message {
     this.isRead = true,
     this.retryCount = 0,
     this.lastAttemptAt,
+    this.copiesRemaining = 1,
     DateTime? expiresAt,
     this.forwardingPolicy = ForwardingPolicy.direct,
     this.copyTokens = 1,
@@ -141,6 +145,9 @@ class Message {
       forwardingPolicy: forwardingPolicy,
       copyTokens: forwardingPolicy == ForwardingPolicy.binarySprayAndWait
           ? ForwardingPolicy.initialCopies
+          : 1,
+      copiesRemaining: forwardingPolicy == ForwardingPolicy.binarySprayAndWait
+          ? defaultCopyBudget
           : 1,
     );
   }
@@ -241,6 +248,7 @@ class Message {
       'expires_at': expiresAt.toUtc().toIso8601String(),
       'forwarding_policy': forwardingPolicy.name,
       'copy_tokens': copyTokens,
+      'copies_remaining': copiesRemaining,
     };
   }
 
@@ -261,6 +269,7 @@ class Message {
       lastAttemptAt: map['last_attempt_at'] == null
           ? null
           : DateTime.parse(map['last_attempt_at'] as String),
+      copiesRemaining: map['copies_remaining'] as int? ?? 1,
       expiresAt: map['expires_at'] == null
           ? DateTime.parse(map['created_at'] as String).toUtc().add(defaultTtl)
           : DateTime.parse(map['expires_at'] as String),
@@ -275,6 +284,7 @@ class Message {
     bool? isRead,
     int? retryCount,
     DateTime? lastAttemptAt,
+    int? copiesRemaining,
     DateTime? expiresAt,
     int? copyTokens,
   }) {
@@ -293,6 +303,7 @@ class Message {
       retryCount: retryCount ?? this.retryCount,
       lastAttemptAt: lastAttemptAt ?? this.lastAttemptAt,
       expiresAt: expiresAt ?? this.expiresAt,
+      copiesRemaining: copiesRemaining ?? this.copiesRemaining,
     );
   }
 

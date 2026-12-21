@@ -1,5 +1,6 @@
 package com.example.multihop_messenger
 
+import android.util.Log
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
@@ -31,6 +32,11 @@ class MainActivity : FlutterActivity() {
     private val permissionRequestCode = 1001
     private val serviceName = "MultiHopMessenger"
     private val serviceUUID = UUID.fromString("8b32a43c-7a5f-4a52-9a5e-6b80cde41f21")
+
+    private val bleListener: (String, String, String?) -> Unit = { type, value, address ->
+        sendEvent(type, value, address)
+        if (type == "peerConnected" || type == "peerDisconnected" || type == "transportChanged") refreshStatus()
+    }
 
     private val discoveredDevices = mutableMapOf<String, Map<String, String>>()
     private var discoveryReceiverRegistered = false
@@ -92,6 +98,29 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+    }
+
+    private fun startBleDiscovery(): String {
+        val adapter = bluetoothAdapter ?: return "Bluetooth not supported"
+        if (!hasConnectPermission() || !hasScanPermission() ||
+            (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED) ||
+            (Build.VERSION.SDK_INT in 23..30 && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED)) {
+            return "Bluetooth permissions required"
+        }
+        if (!adapter.isEnabled) return "Bluetooth is OFF"
+        return try {
+            val intent = Intent(this, MeshForegroundService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+            else startService(intent)
+            "BLE transport starting"
+        } catch (e: Exception) {
+            "Foreground service start failed: ${e.message}"
+        }
+    }
+
+    private fun stopBleDiscovery(): String {
+        stopService(Intent(this, MeshForegroundService::class.java))
+        return "BLE transport stop requested"
     }
 
     private fun startDiscovery(): String {
@@ -199,6 +228,8 @@ class MainActivity : FlutterActivity() {
                 arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_ADVERTISE),
                 permissionRequestCode
             )
+        } else if (Build.VERSION.SDK_INT >= 23) {
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), permissionRequestCode)
         }
     }
 
@@ -211,10 +242,12 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun refreshStatus() {
-        val count = synchronized(lock) { peers.size }
-        connectionStatus = if (count > 0) "Connected ($count)" else if (serverRunning) "Waiting for connection..." else "Disconnected"
-        sendEvent("status", connectionStatus)
-        sendEvent("peersChanged", count.toString())
+        runOnUiThread {
+            val count = synchronized(lock) { peers.size } + MeshForegroundService.connectedAddresses().size
+            connectionStatus = if (count > 0) "Connected ($count)" else if (serverRunning || MeshForegroundService.isTransportRunning()) "Waiting for connection..." else "Disconnected"
+            sendEvent("status", connectionStatus)
+            sendEvent("peersChanged", count.toString())
+        }
     }
 
     private fun closeServerSocket() {
@@ -284,7 +317,8 @@ class MainActivity : FlutterActivity() {
         if (!adapter.isEnabled) return "Bluetooth is OFF"
         if (serverRunning) return "Server is already running"
         return try {
-            val listener = adapter.listenUsingRfcommWithServiceRecord(serviceName, serviceUUID)
+            val listener = adapter.listenUsingInsecureRfcommWithServiceRecord(serviceName, serviceUUID)
+            Log.d("MESH_BT", "Insecure RFCOMM server started")
             synchronized(lock) { serverSocket = listener }
             serverRunning = true
             refreshStatus()
@@ -292,6 +326,7 @@ class MainActivity : FlutterActivity() {
                 try {
                     while (serverRunning) {
                         val incoming = listener.accept()
+                        Log.d("MESH_BT", "Incoming connection: ${incoming.remoteDevice.address}")
                         if (serverRunning) registerPeer(incoming)
                         else try { incoming.close() } catch (_: IOException) { }
                     }
@@ -338,12 +373,26 @@ class MainActivity : FlutterActivity() {
             var socket: BluetoothSocket? = null
             try {
                 val device = adapter.getRemoteDevice(address)
-                socket = device.createRfcommSocketToServiceRecord(serviceUUID)
+                Log.d("MESH_BT", "Connecting to $address")
+                Log.d("MESH_BT", "Bond state: ${device.bondState}")
+
+                socket = device.createInsecureRfcommSocketToServiceRecord(serviceUUID)
+
+                Log.d("MESH_BT", "Socket created")
+
                 if (hasScanPermission()) adapter.cancelDiscovery()
+
+                Log.d("MESH_BT", "Connecting socket...")
+
                 socket.connect()
+
+                Log.d("MESH_BT", "Socket connected successfully")
+
                 registerPeer(socket)
                 socket = null // Ownership transferred to registerPeer.
             } catch (e: Exception) {
+                Log.e("MESH_BT", "Connection failed: $address", e)
+
                 sendEvent("error", "Connection failed ($address): ${e.message}", address)
             } finally {
                 try { socket?.close() } catch (_: IOException) { }
@@ -370,20 +419,31 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun sendMessage(message: String): String {
-        val addresses = synchronized(lock) { peers.keys.toList() }
-        return when (addresses.size) {
-            0 -> "Not connected"
-            1 -> sendMessageToDevice(addresses.first(), message)
-            else -> "Multiple devices connected; use sendMessageToDevice"
+    private fun sendToPeer(address: String, message: String, result: MethodChannel.Result) {
+        if (address.startsWith("ble:")) {
+            if (message.isBlank()) {
+                result.success("Message is empty")
+                return
+            }
+            val accepted = MeshForegroundService.sendPacket(address, message.toByteArray(Charsets.UTF_8))
+            // Existing Dart contract: accepted for transport, not delivered to recipient.
+            result.success(if (accepted) "Message sent" else "Send failed: BLE peer unavailable or queue full")
+        } else {
+            Thread {
+                val response = sendMessageToDevice(address, message)
+                runOnUiThread { result.success(response) }
+            }.start()
         }
     }
 
-    private fun getConnectedDevices(): List<Map<String, String>> = synchronized(lock) {
-        peers.keys.map { address -> mapOf("address" to address) }
-    }
+    private fun getConnectedAddresses(): List<String> =
+        synchronized(lock) { peers.keys.toList() } + MeshForegroundService.connectedAddresses()
+
+    private fun getConnectedDevices(): List<Map<String, String>> =
+        getConnectedAddresses().map { mapOf("address" to it) }
 
     private fun disconnect(): String {
+        stopBleDiscovery()
         closeServerSocket()
         val addresses = synchronized(lock) { peers.keys.toList() }
         addresses.forEach { closePeer(it) }
@@ -397,14 +457,30 @@ class MainActivity : FlutterActivity() {
             .setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     eventSink = events
+                    MeshForegroundService.listener = bleListener
+                    MeshForegroundService.connectedAddresses().forEach { sendEvent("peerConnected", it, it) }
                     refreshStatus()
                 }
-                override fun onCancel(arguments: Any?) { eventSink = null }
+                override fun onCancel(arguments: Any?) {
+                    eventSink = null
+                    if (MeshForegroundService.listener === bleListener) MeshForegroundService.listener = null
+                }
             })
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, methodChannelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+
+                    "getMeshServiceState" -> result.success(MeshForegroundService.state())
+                    "getMeshConnectedPeers" -> result.success(MeshForegroundService.connectedAddresses())
+                    "startMeshService", "startBleDiscovery" -> {
+                        result.success(startBleDiscovery())
+                    }   
+
+                    "stopMeshService", "stopBleDiscovery" -> {
+                        result.success(stopBleDiscovery())
+                    }
+
                     "startDiscovery" -> {
                         result.success(startDiscovery())
                     }
@@ -450,26 +526,29 @@ class MainActivity : FlutterActivity() {
                     "getConnectedDevices" -> result.success(getConnectedDevices())
                     "sendMessage" -> {
                         val message = call.argument<String>("message") ?: ""
-                        Thread {
-                            val response = sendMessage(message)
-                            runOnUiThread { result.success(response) }
-                        }.start()
+                        val addresses = getConnectedAddresses()
+                        when (addresses.size) {
+                            0 -> result.success("Not connected")
+                            1 -> sendToPeer(addresses.first(), message, result)
+                            else -> result.success("Multiple devices connected; use sendMessageToDevice")
+                        }
                     }
                     "sendMessageToDevice" -> {
                         val address = call.argument<String>("address")
                         val message = call.argument<String>("message") ?: ""
                         if (address.isNullOrBlank()) result.error("INVALID_ADDRESS", "Device address is missing", null)
-                        else Thread {
-                            val response = sendMessageToDevice(address, message)
-                            runOnUiThread { result.success(response) }
-                        }.start()
+                        else sendToPeer(address, message, result)
                     }
                     "disconnectDevice" -> {
                         val address = call.argument<String>("address")
                         if (address.isNullOrBlank()) result.error("INVALID_ADDRESS", "Device address is missing", null)
                         else {
-                            closePeer(address)
-                            result.success("Disconnected: $address")
+                            if (address.startsWith("ble:")) {
+                                result.success("Stop BLE discovery to disconnect automatic BLE peers")
+                            } else {
+                                closePeer(address)
+                                result.success("Disconnected: $address")
+                            }
                         }
                     }
                     "disconnect" -> result.success(disconnect())
@@ -478,9 +557,36 @@ class MainActivity : FlutterActivity() {
             }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(
+            requestCode,
+            permissions,
+            grantResults
+        )
+
+        if (requestCode == permissionRequestCode) {
+
+            val granted = grantResults.isNotEmpty() &&
+                grantResults.all {
+                    it == PackageManager.PERMISSION_GRANTED
+                }
+
+            sendEvent(
+                "bluetoothPermissionResult",
+                granted.toString()
+            )
+        }
+    }
+
     override fun onDestroy() {
-        disconnect()
+        if (MeshForegroundService.listener === bleListener) MeshForegroundService.listener = null
         eventSink = null
+        closeServerSocket()
+        synchronized(lock) { peers.keys.toList() }.forEach { closePeer(it) }
         if (discoveryReceiverRegistered) {
             unregisterReceiver(discoveryReceiver)
             discoveryReceiverRegistered = false

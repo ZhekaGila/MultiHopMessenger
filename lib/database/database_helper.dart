@@ -1,3 +1,4 @@
+import 'package:uuid/uuid.dart';
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -5,6 +6,9 @@ import '../models/network_log.dart';
 import '../models/message.dart';
 import '../models/forwarding_policy.dart';
 import '../models/receipt.dart';
+import '../models/spray_transfer.dart';
+
+enum SprayReceiveResult { accepted, duplicate, rejected }
 
 class DatabaseHelper {
   DatabaseHelper._();
@@ -134,6 +138,53 @@ class DatabaseHelper {
     """);
   }
 
+  static Future<void> _createMessageTransfersTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE message_transfers (
+        message_id TEXT NOT NULL,
+        peer_device_id TEXT NOT NULL,
+        transfer_id TEXT NOT NULL UNIQUE,
+        copies_transferred INTEGER NOT NULL
+          CHECK (copies_transferred BETWEEN 1 AND 8),
+        status TEXT NOT NULL DEFAULT 'reserved'
+          CHECK (status IN ('reserved', 'confirmed')),
+        created_at TEXT NOT NULL,
+        confirmed_at TEXT,
+        PRIMARY KEY (message_id, peer_device_id)
+      )
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_message_transfers_status
+      ON message_transfers(status)
+    ''');
+  }
+
+  static Future<void> _createReceivedSprayTransfersTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE received_spray_transfers (
+        transfer_id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL UNIQUE,
+        sender_device_id TEXT NOT NULL,
+        receiver_device_id TEXT NOT NULL,
+        copies_transferred INTEGER NOT NULL
+          CHECK (copies_transferred BETWEEN 1 AND 4),
+        received_at TEXT NOT NULL
+      )
+    ''');
+  }
+
+  static Future<void> _createReceiptTransfersTable(Database db) async {
+    await db.execute('''CREATE TABLE receipt_transfers (
+        receipt_id TEXT NOT NULL,
+        peer_device_id TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_attempt_ms INTEGER NOT NULL,
+        confirmed INTEGER NOT NULL DEFAULT 0 CHECK (confirmed IN (0, 1)),
+        PRIMARY KEY (receipt_id, peer_device_id)
+      )''');
+  }
+
   Future<Database> get database async {
     if (_database != null) return _database!;
 
@@ -142,7 +193,7 @@ class DatabaseHelper {
 
     _database = await openDatabase(
       path,
-      version: 10,
+      version: 12,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE messages (
@@ -159,7 +210,9 @@ class DatabaseHelper {
             last_attempt_at TEXT,
             expires_at TEXT NOT NULL,
             forwarding_policy TEXT NOT NULL DEFAULT 'direct',
-            copy_tokens INTEGER NOT NULL DEFAULT 1
+            copy_tokens INTEGER NOT NULL DEFAULT 1,
+            copies_remaining INTEGER NOT NULL DEFAULT 1
+              CHECK (copies_remaining BETWEEN 0 AND 8)
           )
         ''');
 
@@ -180,23 +233,11 @@ class DatabaseHelper {
         await db.execute(
           'CREATE TABLE online_uploads (message_id TEXT PRIMARY KEY)',
         );
+        await _createMessageTransfersTable(db);
+        await _createReceivedSprayTransfersTable(db);
+        await _createReceiptTransfersTable(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 10) {
-          await db.execute(
-            'CREATE TABLE online_uploads (message_id TEXT PRIMARY KEY)',
-          );
-        }
-        if (oldVersion < 9) {
-          await db.execute(
-            "ALTER TABLE messages ADD COLUMN forwarding_policy TEXT NOT NULL DEFAULT 'direct'",
-          );
-          await db.execute(
-            "ALTER TABLE messages ADD COLUMN copy_tokens INTEGER NOT NULL DEFAULT 1",
-          );
-          await _createRoutingTables(db);
-        }
-
         if (oldVersion < 2) {
           await _createNetworkLogsTable(db);
         }
@@ -272,6 +313,57 @@ class DatabaseHelper {
             SET status = 'discarded'
             WHERE status = 'pending' AND auth_mac IS NULL
           ''');
+        }
+
+        // Versions 9–11 were used by two divergent branches.
+        final columns = (await db.rawQuery('PRAGMA table_info(messages)'))
+            .map((row) => row['name'])
+            .toSet();
+        final hadCopies = columns.contains('copies_remaining');
+        final hadPolicy = columns.contains('forwarding_policy');
+        if (!hadPolicy) {
+          await db.execute(
+            "ALTER TABLE messages ADD COLUMN forwarding_policy TEXT NOT NULL DEFAULT 'direct'",
+          );
+          if (hadCopies) {
+            await db.execute(
+              "UPDATE messages SET forwarding_policy = 'binarySprayAndWait'",
+            );
+          }
+        }
+        if (!columns.contains('copy_tokens')) {
+          await db.execute(
+            'ALTER TABLE messages ADD COLUMN copy_tokens INTEGER NOT NULL DEFAULT 1',
+          );
+        }
+        if (!hadCopies) {
+          await db.execute(
+            'ALTER TABLE messages ADD COLUMN copies_remaining INTEGER NOT NULL DEFAULT 1 CHECK (copies_remaining BETWEEN 0 AND 8)',
+          );
+          // Preserve the remaining budget, never reissue old grants.
+          await db.execute(
+            "UPDATE messages SET copies_remaining = MAX(0, MIN(8, copy_tokens)) WHERE forwarding_policy = 'binarySprayAndWait'",
+          );
+        }
+        final tables = (await db.rawQuery(
+          "SELECT name FROM sqlite_master WHERE type = 'table'",
+        )).map((row) => row['name']).toSet();
+        if (!tables.contains('forwarding_transfers')) {
+          await _createRoutingTables(db);
+        }
+        if (!tables.contains('online_uploads')) {
+          await db.execute(
+            'CREATE TABLE online_uploads (message_id TEXT PRIMARY KEY)',
+          );
+        }
+        if (!tables.contains('message_transfers')) {
+          await _createMessageTransfersTable(db);
+        }
+        if (!tables.contains('received_spray_transfers')) {
+          await _createReceivedSprayTransfersTable(db);
+        }
+        if (!tables.contains('receipt_transfers')) {
+          await _createReceiptTransfersTable(db);
         }
       },
     );
@@ -414,6 +506,192 @@ class DatabaseHelper {
     return rowId != 0;
   }
 
+  // Reserve before sending. Never refund an ambiguous transmission:
+  // the remote peer may already have persisted its allocation.
+  Future<Map<String, Object?>?> reserveSprayTransfer({
+    required String messageId,
+    required String peerDeviceId,
+    required String localDeviceId,
+    required DateTime now,
+    bool existingOnly = false,
+  }) async {
+    if (messageId.isEmpty ||
+        peerDeviceId.isEmpty ||
+        localDeviceId.isEmpty ||
+        peerDeviceId == localDeviceId) {
+      return null;
+    }
+    final db = await database;
+    return db.transaction<Map<String, Object?>?>((txn) async {
+      final rows = await txn.query(
+        'messages',
+        where: 'id = ?',
+        whereArgs: [messageId],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+      final message = Message.fromMap(rows.single);
+      if (message.forwardingPolicy != ForwardingPolicy.binarySprayAndWait ||
+          !message.hasAuthenticatedMetadata ||
+          !message.expiresAt.isAfter(now.toUtc()) ||
+          !['pending', 'sent', 'forwarded'].contains(message.status) ||
+          message.receiverId == localDeviceId ||
+          peerDeviceId == message.senderId ||
+          peerDeviceId == message.receiverId ||
+          message.hopCount < 0 ||
+          message.hopCount >= 4) {
+        return null;
+      }
+      final existing = await txn.query(
+        'message_transfers',
+        where: 'message_id = ? AND peer_device_id = ?',
+        whereArgs: [messageId, peerDeviceId],
+        limit: 1,
+      );
+      if (existing.isNotEmpty) {
+        return existing.single['status'] == 'reserved' ? existing.single : null;
+      }
+      if (existingOnly || message.copiesRemaining <= 1) return null;
+      final legacy = await txn.query(
+        'forwarding_transfers',
+        where: 'message_id = ? AND peer_id = ?',
+        whereArgs: [messageId, peerDeviceId],
+        limit: 1,
+      );
+      if (legacy.isNotEmpty) return null;
+      final allocation = message.copiesRemaining ~/ 2;
+      final transfer = <String, Object?>{
+        'message_id': messageId,
+        'peer_device_id': peerDeviceId,
+        'transfer_id': Uuid().v4(),
+        'copies_transferred': allocation,
+        'status': 'reserved',
+        'created_at': now.toUtc().toIso8601String(),
+        'confirmed_at': null,
+      };
+      final updated = await txn.update(
+        'messages',
+        {'copies_remaining': message.copiesRemaining - allocation},
+        where: 'id = ? AND copies_remaining = ?',
+        whereArgs: [messageId, message.copiesRemaining],
+      );
+      if (updated != 1) throw StateError('Copy reservation failed');
+      await txn.insert('message_transfers', transfer);
+      return transfer;
+    });
+  }
+
+  // Caller must authenticate the acknowledgement before invoking this.
+  Future<bool> confirmSprayTransfer({
+    required String messageId,
+    required String peerDeviceId,
+    required String transferId,
+    required DateTime now,
+  }) async {
+    final db = await database;
+    return db.transaction<bool>((txn) async {
+      final rows = await txn.query(
+        'message_transfers',
+        where: 'message_id = ? AND peer_device_id = ? AND transfer_id = ?',
+        whereArgs: [messageId, peerDeviceId, transferId],
+        limit: 1,
+      );
+      if (rows.isEmpty) return false;
+      if (rows.single['status'] == 'confirmed') return true;
+      return await txn.update(
+            'message_transfers',
+            {
+              'status': 'confirmed',
+              'confirmed_at': now.toUtc().toIso8601String(),
+            },
+            where: 'transfer_id = ? AND status = ?',
+            whereArgs: [transferId, 'reserved'],
+          ) ==
+          1;
+    });
+  }
+
+  // Caller must establish the peer identity before accepting a transfer.
+  // A duplicate may be acknowledged again, but never credits extra copies.
+  Future<SprayReceiveResult> acceptSprayTransfer({
+    required SprayTransfer transfer,
+    required String localDeviceId,
+    required String connectedPeerId,
+    required DateTime now,
+  }) async {
+    final message = transfer.message;
+    if (message.forwardingPolicy != ForwardingPolicy.binarySprayAndWait ||
+        !transfer.isAddressedTo(
+          localDeviceId: localDeviceId,
+          connectedPeerId: connectedPeerId,
+          now: now,
+        ) ||
+        message.senderId == localDeviceId ||
+        message.receiverId == localDeviceId ||
+        !message.hasAuthenticatedMetadata ||
+        message.createdAt.toUtc().isAfter(
+          now.toUtc().add(const Duration(minutes: 5)),
+        )) {
+      return SprayReceiveResult.rejected;
+    }
+    final db = await database;
+    return db.transaction<SprayReceiveResult>((txn) async {
+      final transfers = await txn.query(
+        'received_spray_transfers',
+        where: 'transfer_id = ?',
+        whereArgs: [transfer.transferId],
+        limit: 1,
+      );
+      final messages = await txn.query(
+        'messages',
+        where: 'id = ?',
+        whereArgs: [message.id],
+        limit: 1,
+      );
+      if (transfers.isNotEmpty) {
+        final row = transfers.single;
+        if (row['message_id'] != message.id ||
+            row['sender_device_id'] != connectedPeerId ||
+            row['receiver_device_id'] != localDeviceId ||
+            row['copies_transferred'] != transfer.copiesTransferred ||
+            messages.isEmpty) {
+          return SprayReceiveResult.rejected;
+        }
+        final stored = Message.fromMap(messages.single);
+        if (stored.senderId != message.senderId ||
+            stored.receiverId != message.receiverId ||
+            stored.createdAt.toUtc() != message.createdAt.toUtc() ||
+            stored.encryptedPayload != message.encryptedPayload ||
+            stored.hopCount != message.hopCount) {
+          return SprayReceiveResult.rejected;
+        }
+        return SprayReceiveResult.duplicate;
+      }
+      // Do not merge budgets from different paths or legacy chat packets.
+      if (messages.isNotEmpty) return SprayReceiveResult.rejected;
+      final relay = message.copyWith(
+        text: '',
+        status: 'pending',
+        isRead: true,
+        copiesRemaining: transfer.copiesTransferred,
+      );
+      await txn.insert(
+        'messages',
+        relay.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.abort,
+      );
+      await txn.insert('received_spray_transfers', {
+        'transfer_id': transfer.transferId,
+        'message_id': message.id,
+        'sender_device_id': connectedPeerId,
+        'receiver_device_id': localDeviceId,
+        'copies_transferred': transfer.copiesTransferred,
+        'received_at': now.toUtc().toIso8601String(),
+      }, conflictAlgorithm: ConflictAlgorithm.abort);
+      return SprayReceiveResult.accepted;
+    });
+  }
+
   Future<bool> insertReceipt(Receipt receipt) async {
     if (!receipt.isAuthenticated) {
       throw StateError('Cannot persist an unauthenticated receipt');
@@ -498,15 +776,77 @@ class DatabaseHelper {
 
   Future<List<Receipt>> getPendingReceipts() async {
     final db = await database;
-
     final rows = await db.query(
       'receipts',
-      where: 'status = ?',
-      whereArgs: ['pending'],
+      where: 'status IN (?, ?) AND julianday(created_at) > julianday(?)',
+      whereArgs: [
+        'pending',
+        'forwarded',
+        DateTime.now()
+            .toUtc()
+            .subtract(const Duration(hours: 48))
+            .toIso8601String(),
+      ],
       orderBy: 'created_at ASC',
     );
-
     return rows.map(Receipt.fromMap).toList();
+  }
+
+  Future<bool> reserveReceiptAttempt(Receipt receipt, String peerId) async {
+    final db = await database;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return db.transaction<bool>((txn) async {
+      final rows = await txn.query(
+        'receipt_transfers',
+        where: 'receipt_id = ? AND peer_device_id = ?',
+        whereArgs: [receipt.id, peerId],
+      );
+      if (rows.isNotEmpty) {
+        final row = rows.single;
+        final attempts = row['attempts'] as int;
+        if (row['confirmed'] == 1 ||
+            attempts >= 10 ||
+            now - (row['last_attempt_ms'] as int) < 15000) {
+          return false;
+        }
+        await txn.update(
+          'receipt_transfers',
+          {'attempts': attempts + 1, 'last_attempt_ms': now},
+          where: 'receipt_id = ? AND peer_device_id = ?',
+          whereArgs: [receipt.id, peerId],
+        );
+      } else {
+        if (peerId != receipt.receiverId) {
+          final count =
+              Sqflite.firstIntValue(
+                await txn.rawQuery(
+                  'SELECT COUNT(*) FROM receipt_transfers WHERE receipt_id = ? AND peer_device_id != ?',
+                  [receipt.id, receipt.receiverId],
+                ),
+              ) ??
+              0;
+          if (count >= 4) return false;
+        }
+        await txn.insert('receipt_transfers', {
+          'receipt_id': receipt.id,
+          'peer_device_id': peerId,
+          'attempts': 1,
+          'last_attempt_ms': now,
+        });
+      }
+      return true;
+    });
+  }
+
+  Future<bool> confirmReceiptAttempt(String receiptId, String peerId) async {
+    final db = await database;
+    return await db.update(
+          'receipt_transfers',
+          {'confirmed': 1},
+          where: 'receipt_id = ? AND peer_device_id = ?',
+          whereArgs: [receiptId, peerId],
+        ) ==
+        1;
   }
 
   Future<void> updateReceiptStatus(String receiptId, String status) async {
@@ -566,13 +906,15 @@ class DatabaseHelper {
         return null;
       }
 
-      if (message.status == 'failed' || message.status == 'expired') {
+      if (message.status == 'failed') {
         return null;
       }
 
       const statusRanks = Message.statusRanks;
 
-      final currentRank = statusRanks[message.status];
+      final currentRank = message.status == 'expired'
+          ? 0
+          : statusRanks[message.status];
 
       if (currentRank == null) {
         return null;
@@ -801,7 +1143,8 @@ class DatabaseHelper {
       );
       if (rows.isEmpty) return null;
       final current = Message.fromMap(rows.first);
-      if (!current.expiresAt.isAfter(now) ||
+      if (current.forwardingPolicy == ForwardingPolicy.binarySprayAndWait ||
+          !current.expiresAt.isAfter(now) ||
           !['pending', 'sent', 'forwarded'].contains(current.status)) {
         return null;
       }
@@ -838,15 +1181,6 @@ class DatabaseHelper {
         destination: destination,
       );
       if (grant == 0) return null;
-      if (current.forwardingPolicy == ForwardingPolicy.binarySprayAndWait &&
-          !destination) {
-        await txn.update(
-          'messages',
-          {'copy_tokens': current.copyTokens - grant},
-          where: 'id = ?',
-          whereArgs: [message.id],
-        );
-      }
       await txn.insert('forwarding_transfers', {
         'message_id': message.id,
         'peer_id': peerId,

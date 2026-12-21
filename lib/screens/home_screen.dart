@@ -24,6 +24,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final RoutingService routingService = RoutingService.instance;
   final NetworkLogger networkLogger = NetworkLogger.instance;
+  final Map<String, int> nearbyMeshPeers = {};
 
   final bluetoothService = BluetoothService.instance;
 
@@ -67,8 +68,6 @@ class _HomeScreenState extends State<HomeScreen> {
   final Map<String, String> peerIdsByAddress = {};
 
   final Map<String, String> publicKeysByDeviceId = {};
-
-  final Map<String, Set<String>> receiptAckExpectedPeers = {};
 
   ForwardingPolicy selectedPolicy = ForwardingPolicy.direct;
   DateTime? lastCleanupAt;
@@ -285,6 +284,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Timer? messageRetryTimer;
 
+  Timer? helloRetryTimer;
+
+  final Set<String> helloInProgress = {};
+
   bool forwardingReceipts = false;
 
   bool retryingMessages = false;
@@ -305,12 +308,8 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
 
-    initializeDeviceIdentity();
     unawaited(loadForwardingPolicy());
     unawaited(loadOnlineSettings());
-
-    loadConnectedDevices();
-
     eventSubscription = bluetoothService.listenToEvents(
       handleBluetoothEvent,
       onError: (Object error) {
@@ -321,6 +320,12 @@ class _HomeScreenState extends State<HomeScreen> {
       },
     );
 
+    initializeDeviceIdentity();
+    loadConnectedDevices();
+
+    helloRetryTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      unawaited(retryPendingHello());
+    });
     receiptRetryTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       unawaited(forwardPendingReceipts());
     });
@@ -328,6 +333,39 @@ class _HomeScreenState extends State<HomeScreen> {
       unawaited(retryPendingMessages());
       unawaited(syncOnline());
     });
+  }
+
+  Future<void> stopAutomaticDiscovery() async {
+    await callKotlin('stopBleDiscovery');
+
+    if (!mounted) return;
+
+    setState(() {
+      nearbyMeshPeers.clear();
+    });
+
+    await loadConnectedDevices();
+  }
+
+  Future<void> startAutomaticDiscovery({bool requestPermission = true}) async {
+    try {
+      final result = await bluetoothService.startBleDiscovery();
+
+      debugPrint('[BLE] Transport result: $result');
+
+      if (!mounted) return;
+
+      setState(() {
+        status = result ?? 'Unknown BLE status';
+      });
+
+      if (result == 'Bluetooth permissions required' && requestPermission) {
+        await bluetoothService.invokeString('requestBluetoothPermission');
+      }
+    } catch (e, stackTrace) {
+      debugPrint('[BLE] Transport error: $e');
+      debugPrintStack(stackTrace: stackTrace);
+    }
   }
 
   Future<bool> sendPacketToDevice(String address, String packet) async {
@@ -392,6 +430,30 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> retryPendingHello() async {
+    if (!mounted || localDeviceId.isEmpty) return;
+
+    for (final address in List<String>.from(connectedAddresses)) {
+      if (!mounted) return;
+
+      final peerId = peerIdsByAddress[address];
+
+      if (peerId != null && publicKeysByDeviceId.containsKey(peerId)) {
+        continue;
+      }
+
+      if (!helloInProgress.add(address)) continue;
+
+      try {
+        debugPrint('[HELLO] Retrying for $address');
+
+        await sendHello(address);
+      } finally {
+        helloInProgress.remove(address);
+      }
+    }
+  }
+
   Future<void> sendRoutes(String address) async {
     if (!connectedAddresses.contains(address) || localDeviceId.isEmpty) {
       return;
@@ -426,7 +488,13 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> sendHello(String address) async {
-    if (!connectedAddresses.contains(address) || localDeviceId.isEmpty) {
+    if (!connectedAddresses.contains(address)) {
+      debugPrint('[HELLO] Skipped: peer not connected');
+      return;
+    }
+
+    if (localDeviceId.isEmpty) {
+      debugPrint('[HELLO] Skipped: local ID not initialized');
       return;
     }
 
@@ -437,14 +505,19 @@ class _HomeScreenState extends State<HomeScreen> {
 
       helloPacket['publicKey'] = publicKey;
     } catch (e) {
-      debugPrint('HELLO public key error: $e');
+      debugPrint('[HELLO] Public key error: $e');
+      return;
     }
+
+    if (!mounted || !connectedAddresses.contains(address)) {
+      return;
+    }
+
+    debugPrint('[HELLO] Sending to $address');
 
     final success = await sendPacketToDevice(address, jsonEncode(helloPacket));
 
-    if (!success) {
-      debugPrint('HELLO failed for $address');
-    }
+    debugPrint('[HELLO] Send result: $success');
   }
 
   Future<bool> rememberPeerPublicKey(String deviceId, dynamic publicKey) async {
@@ -652,76 +725,91 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<String> receiptHopMac(
+    Map<String, dynamic> packet,
+    String sender,
+    String receiver,
+    String peerId,
+  ) async {
+    final key = publicKeysByDeviceId[peerId];
+    if (key == null) throw StateError('Missing peer key');
+    final secret = await KeyManagementService.instance
+        .deriveControlAuthenticationKey(
+          remotePublicKey: key,
+          purpose: 'receipt-hop-v2',
+          senderId: sender,
+          receiverId: receiver,
+        );
+    return base64Encode(
+      (await Hmac.sha256().calculateMac(
+        utf8.encode(jsonEncode(packet)),
+        secretKey: secret,
+      )).bytes,
+    );
+  }
+
+  Future<bool> sendReceiptHop(
+    String address,
+    String peerId,
+    Map<String, dynamic> packet,
+  ) async {
+    final body = <String, dynamic>{
+      ...packet,
+      'hop_sender': localDeviceId,
+      'hop_receiver': peerId,
+    };
+    final mac = await receiptHopMac(body, localDeviceId, peerId, peerId);
+    if (peerIdsByAddress[address] != peerId) return false;
+    return sendPacketToDevice(address, jsonEncode({...body, 'hop_mac': mac}));
+  }
+
+  Future<bool> verifyReceiptHop(
+    Map<String, dynamic> data,
+    String address,
+  ) async {
+    final peerId = peerIdsByAddress[address];
+    if (peerId == null ||
+        !connectedAddresses.contains(address) ||
+        data['hop_sender'] != peerId ||
+        data['hop_receiver'] != localDeviceId ||
+        data['hop_mac'] is! String) {
+      return false;
+    }
+    final supplied = data['hop_mac'] as String;
+    final body = Map<String, dynamic>.from(data)..remove('hop_mac');
+    final expected = await receiptHopMac(body, peerId, localDeviceId, peerId);
+    if (supplied.length != expected.length) return false;
+    var diff = 0;
+    for (var i = 0; i < expected.length; i++) {
+      diff |= supplied.codeUnitAt(i) ^ expected.codeUnitAt(i);
+    }
+    return diff == 0 &&
+        peerIdsByAddress[address] == peerId &&
+        connectedAddresses.contains(address);
+  }
+
   Future<void> sendReceiptAck(String receiptId, String senderAddress) async {
     final peerId = peerIdsByAddress[senderAddress];
     if (peerId == null || localDeviceId.isEmpty) return;
-
-    late final Map<String, dynamic> packet;
-    try {
-      packet = await ReceiptAuthenticationService.instance.createReceiptAck(
-        receiptId: receiptId,
-        senderId: localDeviceId,
-        receiverId: peerId,
-      );
-    } catch (error) {
-      debugPrint('Receipt ACK not sent: peer key is not verified ($error)');
-      return;
-    }
-
-    final success = await sendPacketToDevice(senderAddress, jsonEncode(packet));
-
-    debugPrint(
-      'Receipt ACK $receiptId: '
-      '${success ? "sent" : "failed"}',
-    );
+    await sendReceiptHop(senderAddress, peerId, {
+      'type': 'receipt_ack',
+      'receipt_id': receiptId,
+    });
   }
 
   Future<void> handleReceiptAck(
     Map<String, dynamic> data,
     String senderAddress,
   ) async {
-    try {
-      final receiptId = data['receipt_id'];
-      final senderId = data['sender_id'];
-
-      if (receiptId is! String ||
-          senderId is! String ||
-          receiptId.isEmpty ||
-          senderId.isEmpty) {
-        return;
-      }
-
-      if (!connectedAddresses.contains(senderAddress) ||
-          peerIdsByAddress[senderAddress] != senderId) {
-        debugPrint('Receipt ACK rejected: unknown peer');
-        return;
-      }
-
-      final authenticated = await ReceiptAuthenticationService.instance
-          .verifyReceiptAck(
-            packet: data,
-            localDeviceId: localDeviceId,
-            peerId: senderId,
-          );
-      if (!authenticated) {
-        debugPrint('Receipt ACK rejected: authentication failed');
-        return;
-      }
-
-      final expectedPeers = receiptAckExpectedPeers[receiptId];
-
-      if (expectedPeers == null || !expectedPeers.contains(senderId)) {
-        debugPrint('Receipt ACK rejected: unexpected sender');
-        return;
-      }
-
-      await DatabaseHelper.instance.updateReceiptStatus(receiptId, 'forwarded');
-
-      receiptAckExpectedPeers.remove(receiptId);
-
-      debugPrint('Receipt $receiptId acknowledged by $senderId');
-    } catch (e) {
-      debugPrint('Receipt ACK processing error: $e');
+    final peerId = peerIdsByAddress[senderAddress];
+    final receiptId = data['receipt_id'];
+    if (peerId == null || receiptId is! String || receiptId.isEmpty) return;
+    if (!await verifyReceiptHop(data, senderAddress)) return;
+    if (await DatabaseHelper.instance.confirmReceiptAttempt(
+      receiptId,
+      peerId,
+    )) {
+      debugPrint('[RECEIPT] $receiptId confirmed by $peerId');
     }
   }
 
@@ -750,7 +838,12 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-    if (message.forwardingPolicy != ForwardingPolicy.direct) {
+    if (message.forwardingPolicy == ForwardingPolicy.binarySprayAndWait &&
+        message.receiverId != senderDeviceId) {
+      return;
+    }
+    if (message.forwardingPolicy != ForwardingPolicy.direct &&
+        message.forwardingPolicy != ForwardingPolicy.binarySprayAndWait) {
       final knownTransfer = await DatabaseHelper.instance.acknowledgeTransfer(
         messageId,
         senderDeviceId,
@@ -886,8 +979,11 @@ class _HomeScreenState extends State<HomeScreen> {
         receiverId: savedMessage.senderId,
         createdAt: DateTime.now().toUtc(),
       );
-      final deliveryReceipt = await ReceiptAuthenticationService.instance
-          .authenticate(
+      final deliveryReceipt =
+          await DatabaseHelper.instance.getReceiptById(
+            unsignedDeliveryReceipt.id,
+          ) ??
+          await ReceiptAuthenticationService.instance.authenticate(
             receipt: unsignedDeliveryReceipt,
             localDeviceId: localDeviceId,
           );
@@ -1012,114 +1108,188 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> forwardMessagesToPeer(String address) async {
-    if (!connectedAddresses.contains(address)) {
-      return;
-    }
+  final Map<String, DateTime> sprayAttempts = {};
 
-    final peerId = peerIdsByAddress[address];
-
-    if (peerId == null || peerId.isEmpty) {
-      return;
-    }
-
-    await migrateLegacyOutgoingMessages();
-
-    final now = DateTime.now().toUtc();
-    final pendingMessages = await DatabaseHelper.instance.getRetryableMessages(
-      now,
+  Future<String> sprayMac(
+    Map<String, dynamic> packet,
+    String sender,
+    String receiver,
+    String peerId,
+  ) async {
+    final key = publicKeysByDeviceId[peerId];
+    if (key == null) throw StateError('Missing peer key');
+    final secret = await KeyManagementService.instance
+        .deriveControlAuthenticationKey(
+          remotePublicKey: key,
+          purpose: 'spray-v1',
+          senderId: sender,
+          receiverId: receiver,
+        );
+    final mac = await Hmac.sha256().calculateMac(
+      utf8.encode(jsonEncode(packet)),
+      secretKey: secret,
     );
+    return base64Encode(mac.bytes);
+  }
 
-    for (final message in pendingMessages) {
-      if (!connectedAddresses.contains(address)) {
+  Future<bool> sendSprayPacket(
+    String address,
+    String peerId,
+    Map<String, dynamic> packet,
+  ) async {
+    final mac = await sprayMac(packet, localDeviceId, peerId, peerId);
+    if (peerIdsByAddress[address] != peerId) return false;
+    return sendPacketToDevice(address, jsonEncode({...packet, 'authMac': mac}));
+  }
+
+  Future<void> handleSprayPacket(
+    Map<String, dynamic> data,
+    String address,
+  ) async {
+    final peerId = peerIdsByAddress[address];
+    if (peerId == null ||
+        !connectedAddresses.contains(address) ||
+        data['senderDeviceId'] != peerId ||
+        data['receiverDeviceId'] != localDeviceId) {
+      return;
+    }
+    final supplied = data['authMac'];
+    if (supplied is! String) return;
+    final packet = Map<String, dynamic>.from(data)..remove('authMac');
+    final expected = await sprayMac(packet, peerId, localDeviceId, peerId);
+    if (supplied.length != expected.length) return;
+    var diff = 0;
+    for (var i = 0; i < expected.length; i++) {
+      diff |= supplied.codeUnitAt(i) ^ expected.codeUnitAt(i);
+    }
+    if (diff != 0 || peerIdsByAddress[address] != peerId) return;
+    final database = DatabaseHelper.instance;
+    if (packet['type'] == SprayTransfer.packetType) {
+      final transfer = SprayTransfer.fromWireJson(jsonEncode(packet));
+      final result = await database.acceptSprayTransfer(
+        transfer: transfer,
+        localDeviceId: localDeviceId,
+        connectedPeerId: peerId,
+        now: DateTime.now().toUtc(),
+      );
+      if (result == SprayReceiveResult.rejected) return;
+      await sendSprayPacket(
+        address,
+        peerId,
+        SprayTransferAck.forAcceptedTransfer(transfer).toJson(),
+      );
+      debugPrint('[SPRAY] ${transfer.transferId}: $result');
+      unawaited(retryPendingMessages());
+    } else {
+      final ack = SprayTransferAck.fromWireJson(jsonEncode(packet));
+      final reservation = await database.reserveSprayTransfer(
+        messageId: ack.messageId,
+        peerDeviceId: peerId,
+        localDeviceId: localDeviceId,
+        now: DateTime.now().toUtc(),
+        existingOnly: true,
+      );
+      if (reservation == null ||
+          !ack.matchesReservation(
+            reservation: reservation,
+            localDeviceId: localDeviceId,
+            connectedPeerId: peerId,
+          )) {
+        return;
+      }
+      await database.confirmSprayTransfer(
+        messageId: ack.messageId,
+        peerDeviceId: peerId,
+        transferId: ack.transferId,
+        now: DateTime.now().toUtc(),
+      );
+      debugPrint('[SPRAY] Confirmed ${ack.transferId}');
+    }
+  }
+
+  Future<void> forwardMessagesToPeer(String address) async {
+    final peerId = peerIdsByAddress[address];
+    if (peerId == null || !connectedAddresses.contains(address)) return;
+    final database = DatabaseHelper.instance;
+    final now = DateTime.now().toUtc();
+    sprayAttempts.removeWhere(
+      (_, time) => now.difference(time) > const Duration(minutes: 5),
+    );
+    final messages = await database.getRetryableMessages(now);
+    for (final message in messages) {
+      if (!mounted ||
+          peerIdsByAddress[address] != peerId ||
+          !connectedAddresses.contains(address)) {
         break;
       }
-
-      if (message.receiverId == localDeviceId) {
+      if (!message.isEndToEndEncrypted ||
+          message.receiverId == localDeviceId ||
+          message.hopCount >= maxHopCount) {
         continue;
       }
-
-      final payload = message.encryptedPayload;
-
-      if (payload == null || payload.isEmpty) {
-        debugPrint('Skipping unencrypted message: ${message.id}');
+      final direct = message.receiverId == peerId;
+      if (!direct &&
+          (!message.hasAuthenticatedMetadata ||
+              message.senderId == peerId ||
+              !publicKeysByDeviceId.containsKey(peerId))) {
         continue;
       }
-
-      final isOriginalSender = message.senderId == localDeviceId;
-
-      if (!message.isEndToEndEncrypted) {
-        if (!isOriginalSender) {
-          await DatabaseHelper.instance.markMessageFailed(message.id);
-          debugPrint('Legacy relay message discarded: ${message.id}');
-        }
+      if (!direct && findAddressByDeviceId(message.receiverId) != null) {
         continue;
       }
-
-      if (message.forwardingPolicy != ForwardingPolicy.direct) {
+      final isSpray =
+          message.forwardingPolicy == ForwardingPolicy.binarySprayAndWait;
+      if (!isSpray && message.forwardingPolicy != ForwardingPolicy.direct) {
         await forwardResearchMessage(message, address, peerId);
         continue;
       }
-
-      if (!message.isRetryDue(now)) continue;
-
-      final nextHopCount = isOriginalSender
-          ? message.hopCount
-          : message.hopCount + 1;
-
-      if (nextHopCount > maxHopCount) {
-        debugPrint('Hop limit reached: ${message.id}');
-        await DatabaseHelper.instance.markMessageFailed(message.id);
+      if (!isSpray &&
+          !direct &&
+          findNextHopAddress(message.receiverId) != address) {
         continue;
       }
-
-      final nextHopAddress = findNextHopAddress(message.receiverId);
-
-      if (nextHopAddress != address) {
+      final attemptKey = '${message.id}:$peerId';
+      final previous = sprayAttempts[attemptKey];
+      if (previous != null &&
+          now.difference(previous) < const Duration(seconds: 15)) {
         continue;
       }
-
       if (!forwardingMessageIds.add(message.id)) continue;
-
       try {
-        final recorded = await DatabaseHelper.instance.recordMessageAttempt(
-          message.id,
-          now,
-        );
-        if (!recorded) continue;
-        if (message.retryCount > 0) {
-          await networkLogger.log(
-            eventType: NetworkLogEventTypes.queueRetry,
-            deviceId: localDeviceId,
-            messageId: message.id,
-            peerId: peerId,
-            hopCount: message.hopCount,
-            details: 'Retry attempt ${message.retryCount + 1}',
+        if (direct || !isSpray) {
+          if (!message.isRetryDue(now) ||
+              (isSpray && message.copiesRemaining < 1)) {
+            continue;
+          }
+          if (!await database.recordMessageAttempt(message.id, now)) continue;
+          sprayAttempts[attemptKey] = now;
+          final hops = message.senderId == localDeviceId
+              ? message.hopCount
+              : message.hopCount + 1;
+          final sent = await sendPacketToDevice(
+            address,
+            message.copyWith(hopCount: hops).toWireJson(),
           );
-        }
-        final forwardedMessage = message.copyWith(hopCount: nextHopCount);
-        final success = await sendPacketToDevice(
-          address,
-          forwardedMessage.toWireJson(),
-        );
-
-        if (success) {
-          await markPacketSent(message.id, peerId);
-          networkLogger.log(
-            eventType: isOriginalSender ? 'SEND' : 'FORWARD',
-            deviceId: localDeviceId,
-            messageId: message.id,
-            peerId: peerId,
-            hopCount: forwardedMessage.hopCount,
-            details: 'Stored message transmitted to $address',
-          );
-
-          debugPrint('Stored message ${message.id} transmitted to $peerId');
+          if (sent) await markPacketSent(message.id, peerId);
         } else {
-          debugPrint('Failed to transmit stored message ${message.id}');
-
-          break;
+          final reservation = await database.reserveSprayTransfer(
+            messageId: message.id,
+            peerDeviceId: peerId,
+            localDeviceId: localDeviceId,
+            now: now,
+          );
+          if (reservation == null) continue;
+          final transfer = SprayTransfer.fromReservation(
+            reservation: reservation,
+            localDeviceId: localDeviceId,
+            message: message,
+          );
+          sprayAttempts[attemptKey] = now;
+          await sendSprayPacket(address, peerId, transfer.toJson());
+          debugPrint('[SPRAY] Sent ${transfer.transferId} to $peerId');
         }
+      } catch (error) {
+        debugPrint('[SPRAY] Forward error: $error');
       } finally {
         forwardingMessageIds.remove(message.id);
       }
@@ -1206,56 +1376,40 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> forwardReceiptsToPeer(String address) async {
-    if (!connectedAddresses.contains(address)) {
-      return;
-    }
-
     final peerId = peerIdsByAddress[address];
-
-    if (peerId == null || peerId.isEmpty) {
+    if (peerId == null ||
+        !connectedAddresses.contains(address) ||
+        !publicKeysByDeviceId.containsKey(peerId)) {
       return;
     }
-
-    final pendingReceipts = await DatabaseHelper.instance.getPendingReceipts();
-
-    for (final receipt in pendingReceipts) {
-      if (!connectedAddresses.contains(address)) {
+    final database = DatabaseHelper.instance;
+    final receipts = await database.getPendingReceipts();
+    for (final receipt in receipts) {
+      if (!mounted ||
+          peerIdsByAddress[address] != peerId ||
+          !connectedAddresses.contains(address)) {
         break;
       }
-
-      if (receipt.receiverId == localDeviceId) {
+      if (!receipt.isAuthenticated ||
+          receipt.receiverId == localDeviceId ||
+          receipt.senderId == peerId ||
+          receipt.hopCount >= maxHopCount) {
         continue;
       }
-
-      final nextHopAddress = findNextHopAddress(receipt.receiverId);
-
-      if (nextHopAddress != address) {
+      final direct = receipt.receiverId == peerId;
+      if (!direct &&
+          (receipt.hopCount >= maxHopCount - 1 ||
+              findAddressByDeviceId(receipt.receiverId) != null)) {
         continue;
       }
-
-      final nextHopCount = receipt.hopCount + 1;
-
-      if (nextHopCount > maxHopCount) {
-        debugPrint('Receipt hop limit reached: ${receipt.id}');
-        continue;
-      }
-
+      if (!await database.reserveReceiptAttempt(receipt, peerId)) continue;
       final packet = receipt.toJson();
-
-      packet['hop_count'] = nextHopCount;
-
-      receiptAckExpectedPeers
-          .putIfAbsent(receipt.id, () => <String>{})
-          .add(peerId);
-
-      final success = await sendPacketToDevice(address, jsonEncode(packet));
-
-      if (success) {
-        debugPrint('Receipt ${receipt.id} transmitted to $peerId');
-      } else {
-        debugPrint('Failed to transmit receipt ${receipt.id}');
-
-        break;
+      packet['hop_count'] = receipt.hopCount + 1;
+      try {
+        await sendReceiptHop(address, peerId, packet);
+        debugPrint('[RECEIPT] Attempt ${receipt.id} to $peerId');
+      } catch (error) {
+        debugPrint('[RECEIPT] Send error: $error');
       }
     }
   }
@@ -1308,7 +1462,7 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       if (packetType == 'delivery_ack' || packetType == 'read_ack') {
-        handleIncomingReceipt(data, senderAddress);
+        await handleIncomingReceipt(data, senderAddress);
         return;
       }
 
@@ -1394,8 +1548,22 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
+      if (!mounted ||
+          localDeviceId.isEmpty ||
+          !connectedAddresses.contains(senderAddress)) {
+        return;
+      }
+
+      final isNewPeer = peerIdsByAddress[senderAddress] == null;
+
       if (packetType == 'hello') {
         final receivedDeviceId = data['deviceId'];
+
+        debugPrint('[HELLO] Received from $senderAddress');
+        debugPrint('[HELLO] Peer ID: $receivedDeviceId');
+        debugPrint(
+          '[HELLO] Public key present: ${data.containsKey('publicKey')}',
+        );
 
         if (receivedDeviceId is String &&
             receivedDeviceId.isNotEmpty &&
@@ -1417,8 +1585,14 @@ class _HomeScreenState extends State<HomeScreen> {
             }
 
             if (!accepted) {
+              peerIdsByAddress.remove(senderAddress);
               debugPrint('HELLO public key rejected: $receivedDeviceId');
+              return;
             }
+          }
+
+          if (isNewPeer) {
+            await sendHello(senderAddress);
           }
 
           forwardMessagesToPeer(senderAddress);
@@ -1430,6 +1604,12 @@ class _HomeScreenState extends State<HomeScreen> {
           unawaited(broadcastPublicKeys());
         }
 
+        return;
+      }
+
+      if (packetType == SprayTransfer.packetType ||
+          packetType == SprayTransferAck.packetType) {
+        await handleSprayPacket(data, senderAddress);
         return;
       }
 
@@ -1480,14 +1660,49 @@ class _HomeScreenState extends State<HomeScreen> {
         }
 
         if (message.receiverId == localDeviceId) {
-          saveReceivedJsonMessage(message, senderAddress);
+          if (message.hopCount >= 0 &&
+              message.hopCount <= maxHopCount &&
+              message.expiresAt.isAfter(DateTime.now().toUtc())) {
+            await saveReceivedJsonMessage(message, senderAddress);
+          }
         } else {
-          saveRelayMessage(message, senderAddress);
+          if (message.forwardingPolicy == ForwardingPolicy.binarySprayAndWait ||
+              !message.hasAuthenticatedMetadata ||
+              message.senderId == localDeviceId ||
+              message.hopCount >= maxHopCount) {
+            return;
+          }
+          final peerId = peerIdsByAddress[senderAddress];
+          if (peerId == null ||
+              await DatabaseHelper.instance.getVerifiedDevicePublicKey(
+                    peerId,
+                  ) ==
+                  null) {
+            return;
+          }
+          final db = DatabaseHelper.instance;
+          final existing = await db.getMessageById(message.id);
+          if (existing != null) {
+            if (existing.senderId != message.senderId ||
+                existing.receiverId != message.receiverId ||
+                existing.encryptedPayload != message.encryptedPayload ||
+                existing.forwardingPolicy != message.forwardingPolicy) {
+              return;
+            }
+          } else {
+            final inserted = await db.insertMessage(
+              message.copyWith(text: '', status: 'pending', isRead: true),
+            );
+            if (!inserted) return;
+          }
+          await sendAck(message.id, senderAddress);
+          unawaited(retryPendingMessages());
         }
 
         return;
       }
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         status = 'Invalid packet: $e';
       });
@@ -1509,7 +1724,13 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
+      if (!await verifyReceiptHop(data, senderAddress)) return;
       final receipt = Receipt.fromJson(data);
+      final now = DateTime.now().toUtc();
+      if (receipt.createdAt.isBefore(now.subtract(const Duration(hours: 48))) ||
+          receipt.createdAt.isAfter(now.add(const Duration(minutes: 5)))) {
+        return;
+      }
 
       if (receipt.type != 'delivery_ack' && receipt.type != 'read_ack') {
         debugPrint('Receipt rejected: invalid type');
@@ -1610,6 +1831,48 @@ class _HomeScreenState extends State<HomeScreen> {
     final type = event['type']?.toString();
     final value = event['value']?.toString() ?? '';
 
+    if (type == 'bluetoothPermissionResult') {
+      if (value == 'true') {
+        unawaited(startAutomaticDiscovery(requestPermission: false));
+      } else {
+        setState(() {
+          status = 'Bluetooth permissions denied';
+        });
+      }
+
+      return;
+    }
+
+    if (type == 'blePeerDiscovered') {
+      final address = event['address']?.toString() ?? '';
+      final rssi = int.tryParse(value);
+
+      if (address.isEmpty || rssi == null || !mounted) {
+        return;
+      }
+
+      setState(() {
+        nearbyMeshPeers[address] = rssi;
+      });
+
+      debugPrint('[BLE] Nearby mesh peer: $address, RSSI: $rssi');
+
+      return;
+    }
+
+    if (type == 'error') {
+      debugPrint('[BLUETOOTH ERROR] $value');
+
+      setState(() {
+        status = value;
+      });
+
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(value)));
+
+      return;
+    }
+
     if (type == 'deviceFound') {
       final rawDevice = event['value'];
 
@@ -1642,13 +1905,17 @@ class _HomeScreenState extends State<HomeScreen> {
     if (type == 'peerConnected') {
       final address = event['address']?.toString() ?? '';
 
-      if (address.isNotEmpty) {
-        loadConnectedDevices().then((_) {
-          if (mounted && connectedAddresses.contains(address)) {
-            sendHello(address);
-          }
-        });
-      }
+      if (address.isEmpty) return;
+
+      setState(() {
+        if (!connectedAddresses.contains(address)) {
+          connectedAddresses.add(address);
+        }
+
+        connectionStatus = 'Connected (${connectedAddresses.length})';
+      });
+
+      debugPrint('[HELLO] Peer connected: $address');
 
       networkLogger.log(
         eventType: 'CONNECT',
@@ -1657,11 +1924,16 @@ class _HomeScreenState extends State<HomeScreen> {
         details: 'Bluetooth connected: $address',
       );
 
+      if (localDeviceId.isNotEmpty) {
+        unawaited(sendHello(address));
+      }
+
       return;
     }
 
     if (type == 'peerDisconnected') {
       final address = event['address']?.toString() ?? '';
+      final disconnectedPeerId = peerIdsByAddress[address];
 
       if (address.isNotEmpty) {
         setState(() {
@@ -1670,13 +1942,21 @@ class _HomeScreenState extends State<HomeScreen> {
           reachablePeers.removeWhere(
             (deviceId, route) => route.nextHopAddress == address,
           );
+
+          connectedAddresses.remove(address);
+          helloInProgress.remove(address);
+          nearbyMeshPeers.remove(address);
+
+          connectionStatus = connectedAddresses.isEmpty
+              ? 'Disconnected'
+              : 'Connected (${connectedAddresses.length})';
         });
       }
 
       networkLogger.log(
         eventType: 'DISCONNECT',
         deviceId: localDeviceId,
-        peerId: peerIdsByAddress[address],
+        peerId: disconnectedPeerId,
         details: 'Bluetooth disconnected: $address',
       );
 
@@ -1965,67 +2245,28 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> saveRelayMessage(Message message, String senderAddress) async {
+  Future<void> startAutomaticServer() async {
     try {
-      if (!message.isEndToEndEncrypted) {
-        debugPrint('Rejected non-E2EE relay message: ${message.id}');
-        return;
-      }
-
-      if (message.hopCount >= maxHopCount) {
-        debugPrint('Hop limit reached: ${message.id}');
-        return;
-      }
-
-      final payload = message.encryptedPayload;
-
-      if (payload == null || payload.isEmpty) {
-        debugPrint('Invalid relay payload: ${message.id}');
-        return;
-      }
-
-      if (message.senderId == localDeviceId) {
-        debugPrint('Routing loop detected: ${message.id}');
-        return;
-      }
-
-      final relayMessage = message.copyWith(text: '', status: 'pending');
-
-      final inserted = await DatabaseHelper.instance.insertMessage(
-        relayMessage,
+      final bluetoothStatus = await bluetoothService.invokeString(
+        'checkBluetooth',
       );
 
-      await sendAck(message.id, senderAddress);
-
-      if (!inserted) {
-        debugPrint('Duplicate relay message: ${message.id}');
+      if (bluetoothStatus != 'Bluetooth is ON') {
+        debugPrint('[AUTO] Server not started: $bluetoothStatus');
         return;
       }
 
-      debugPrint('Relay message saved: ${message.id}');
+      final result = await bluetoothService.invokeString('startServer');
 
-      if (message.forwardingPolicy != ForwardingPolicy.direct) {
-        for (final address in List<String>.from(connectedAddresses)) {
-          if (address != senderAddress) await forwardMessagesToPeer(address);
-        }
-        return;
-      }
+      debugPrint('[AUTO] Server result: $result');
 
-      final nextHopAddress = findNextHopAddress(message.receiverId);
+      if (!mounted) return;
 
-      if (nextHopAddress == null) {
-        debugPrint('No route available. Message stored.');
-        return;
-      }
-
-      if (nextHopAddress == senderAddress) {
-        debugPrint('Skipping sender to prevent routing loop');
-        return;
-      }
-
-      await forwardMessagesToPeer(nextHopAddress);
+      setState(() {
+        status = result ?? 'Unknown server status';
+      });
     } catch (e) {
-      debugPrint('Relay error: $e');
+      debugPrint('[AUTO] Server error: $e');
     }
   }
 
@@ -2058,6 +2299,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
       await DatabaseHelper.instance.migrateLegacySenderId(id);
       await loadConversations();
+      await startAutomaticServer();
+      await startAutomaticDiscovery();
 
       if (kDebugMode) {
         await debugVerifyPeer();
@@ -2348,6 +2591,14 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> sendConversationMessage() async {
+    debugPrint('[CHAT] Send button pressed');
+    debugPrint('[CHAT] Selected peer: $selectedPeerId');
+    debugPrint('[CHAT] Text length: ${messageController.text.length}');
+    debugPrint('[CHAT] Sending: $sending');
+    debugPrint('[CHAT] Local ID: $localDeviceId');
+    debugPrint('[CHAT] Connected addresses: $connectedAddresses');
+    debugPrint('[CHAT] Known peers: $peerIdsByAddress');
+
     final peerId = selectedPeerId;
     final text = messageController.text.trim();
 
@@ -2404,89 +2655,25 @@ class _HomeScreenState extends State<HomeScreen> {
       if (message.forwardingPolicy == ForwardingPolicy.direct) {
         unawaited(syncOnline());
       }
-
-      if (message.forwardingPolicy != ForwardingPolicy.direct) {
-        await retryPendingMessages();
-        await loadConversations();
-        return;
-      }
-
-      final nextHopAddress = findNextHopAddress(peerId);
-
-      if (nextHopAddress == null && onlineUrl != null) {
-        if (mounted) setState(() => status = 'Queued for online delivery');
-        await loadConversations();
-        return;
-      }
-
-      if (nextHopAddress == null) {
-        await networkLogger.log(
-          eventType: NetworkLogEventTypes.queueWaiting,
-          deviceId: localDeviceId,
-          messageId: message.id,
-          peerId: peerId,
-          details: 'No route available. Message remains queued.',
-        );
-        setState(() {
-          status = 'No route available. Message queued.';
-        });
-
-        await loadConversations();
-        return;
-      }
-
-      final isDirectConnection = findAddressByDeviceId(peerId) != null;
-      var success = false;
-      if (forwardingMessageIds.add(message.id)) {
-        try {
-          final recorded = await DatabaseHelper.instance.recordMessageAttempt(
-            message.id,
-            DateTime.now().toUtc(),
-          );
-          if (recorded) {
-            success = await sendPacketToDevice(
-              nextHopAddress,
-              message.toWireJson(),
-            );
-          }
-        } finally {
-          forwardingMessageIds.remove(message.id);
-        }
-      }
-
-      if (success) {
-        await markPacketSent(message.id, peerId);
-      }
-
+      await retryPendingMessages();
       if (!mounted) return;
-
       setState(() {
-        if (success) {
-          status = isDirectConnection
-              ? 'Message sent. Waiting for ACK.'
-              : 'Message sent to relay. Waiting for ACK.';
-        } else {
-          status = 'Send failed. Message queued.';
-        }
+        status = 'Message queued for opportunistic delivery';
       });
 
-      if (!success) {
-        await networkLogger.log(
-          eventType: NetworkLogEventTypes.queueWaiting,
-          deviceId: localDeviceId,
-          messageId: message.id,
-          peerId: peerId,
-          details: 'Transmission unsuccessful. Message remains pending.',
-        );
-      }
-
       await loadConversations();
-    } catch (e) {
+    } catch (e, stackTrace) {
+      debugPrint('[CHAT] Send error: $e');
+      debugPrintStack(stackTrace: stackTrace);
+
       if (!mounted) return;
 
       setState(() {
         status = 'Send error: $e';
       });
+
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Send error: $e')));
     } finally {
       if (mounted) {
         setState(() {
@@ -2516,11 +2703,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    helloRetryTimer?.cancel();
     receiptRetryTimer?.cancel();
     messageRetryTimer?.cancel();
     eventSubscription?.cancel();
     messageController.dispose();
     scrollController.dispose();
+    online.disconnect();
     super.dispose();
   }
 

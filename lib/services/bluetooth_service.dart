@@ -23,6 +23,35 @@ class BluetoothService {
     );
   }
 
+  Future<String?> startMeshService() => invokeString('startMeshService');
+
+  Future<String?> stopMeshService() => invokeString('stopMeshService');
+
+  Future<Map<String, dynamic>> getMeshServiceState() async {
+    final state = await _channel.invokeMapMethod<String, dynamic>(
+      'getMeshServiceState',
+    );
+    if (state == null) {
+      throw StateError('Mesh service state unavailable');
+    }
+    return state;
+  }
+
+  Future<List<String>> getMeshConnectedPeers() async {
+    final peers = await _channel.invokeListMethod<String>(
+      'getMeshConnectedPeers',
+    );
+    return peers ?? <String>[];
+  }
+
+  Future<String?> startBleDiscovery() {
+    return invokeString('startBleDiscovery');
+  }
+
+  Future<String?> stopBleDiscovery() {
+    return invokeString('stopBleDiscovery');
+  }
+
   Future<String?> invokeString(
     String method, [
     Map<String, dynamic>? arguments,
