@@ -51,6 +51,8 @@ extension _ChatsTabBuilder on _HomeScreenState {
         final lastMessage = lastMessagesByPeer[peerId];
         final latestMessage = lastMessage == null
             ? 'No messages yet'
+            : hiddenMessages.contains(lastMessage.id)
+            ? 'Сообщение удалено'
             : lastMessage.senderId == localDeviceId
             ? 'You: ${lastMessage.text}'
             : lastMessage.text;

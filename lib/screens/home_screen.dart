@@ -2480,14 +2480,6 @@ class _HomeScreenState extends State<HomeScreen> {
       for (final peerId in peerIds) {
         lastMessages[peerId] = await DatabaseHelper.instance
             .getLastConversationMessage(localDeviceId, peerId);
-        if (hiddenMessages.contains(lastMessages[peerId]?.id)) {
-          final history = await DatabaseHelper.instance.getConversation(
-            localDeviceId,
-            peerId,
-          );
-          final visible = history.where((m) => !hiddenMessages.contains(m.id));
-          lastMessages[peerId] = visible.isEmpty ? null : visible.last;
-        }
       }
 
       final unreadCounts = await DatabaseHelper.instance.getUnreadCounts(
@@ -2832,11 +2824,8 @@ class _HomeScreenState extends State<HomeScreen> {
           for (final message in conversationMessages) message.id: message,
         };
 
-        conversationMessages =
-            messagesById.values
-                .where((m) => !hiddenMessages.contains(m.id))
-                .toList()
-              ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+        conversationMessages = messagesById.values.toList()
+          ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
 
         loadingMessages = false;
       });
