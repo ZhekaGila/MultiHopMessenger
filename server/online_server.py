@@ -5,6 +5,8 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+from pathlib import Path
 import sqlite3
 import time
 import uuid
@@ -42,6 +44,10 @@ def token_hash(token):
 class Handler(BaseHTTPRequestHandler):
     server_version = "MultiHopMailbox/1"
 
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
+
     def log_message(self, *_):
         pass  # Do not log identifiers or credentials.
 
@@ -65,6 +71,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         path = urlsplit(self.path).path
+        if self.command == "GET" and path == "/healthz":
+            return self.reply(200, {"ok": True})
         identity = self.headers.get("X-Device-Id", "")
         auth = self.headers.get("Authorization", "")
         token = auth[7:] if auth.startswith("Bearer ") else ""
@@ -73,6 +81,11 @@ class Handler(BaseHTTPRequestHandler):
         with closing(connect(self.server.database)) as db, db:
             row = db.execute("SELECT * FROM devices WHERE id=?", (identity,)).fetchone()
             if self.command == "POST" and path == "/v1/register":
+                registration_key = getattr(self.server, "registration_key", None)
+                if row is None and registration_key:
+                    supplied = self.headers.get("X-Registration-Key", "")
+                    if not hmac.compare_digest(supplied.encode(), registration_key.encode()):
+                        return self.reply(403, {"error": "Registration key required"})
                 key = self.body().get("publicKey", "")
                 try:
                     valid_key = len(base64.b64decode(key, validate=True)) == 32
@@ -147,5 +160,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.database = args.database
+    key_file = os.environ.get("MAILBOX_REGISTRATION_KEY_FILE")
+    server.registration_key = Path(key_file).read_text().strip() if key_file else None
+    if key_file and not server.registration_key:
+        raise SystemExit("Registration key file must not be empty")
     print(f"Mailbox listening on {args.host}:{args.port}; use an HTTPS reverse proxy.")
     server.serve_forever()

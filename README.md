@@ -297,3 +297,11 @@ The online channel is used for Direct route messages only. Epidemic and
 Binary Spray-and-Wait remain Bluetooth experiments. Keep the server database
 private and back it up as appropriate. Losing the device's secure storage
 requires a new identity or operator intervention for the server registration.
+
+### Persistent internet deployment
+
+A VPS deployment with Docker Compose, Caddy HTTPS, persistent SQLite storage
+and a registration key is provided in [deploy/README.md](deploy/README.md).
+It requires a VPS and a public DNS name. The app supports the registration key
+in **Devices → Online mailbox → Settings**. The service is not deployed by
+committing these files.

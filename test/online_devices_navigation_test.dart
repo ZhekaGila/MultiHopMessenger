@@ -24,7 +24,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'http://invalid.example');
+    await tester.enterText(
+      find.byType(TextField).first,
+      'http://invalid.example',
+    );
     await tester.tap(find.text('Connect'));
     await tester.pumpAndSettle();
     expect(find.textContaining('Connection failed'), findsOneWidget);

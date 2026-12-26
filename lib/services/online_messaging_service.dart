@@ -36,6 +36,13 @@ class OnlineMessagingService {
     return uri.replace(path: '');
   }
 
+  Future<void> saveRegistrationKey(String address, String key) async {
+    final base = validateServer(address);
+    final storageKey =
+        'mailbox_registration_${base64Url.encode(utf8.encode(base.toString()))}';
+    await _storage.write(key: storageKey, value: key);
+  }
+
   Future<void> connect(String address, String deviceId) async {
     final base = validateServer(address);
     final storageKey =
@@ -49,9 +56,13 @@ class OnlineMessagingService {
       await _storage.write(key: storageKey, value: token);
     }
     final publicKey = await KeyManagementService.instance.getPublicKey();
+    final registrationKey = await _storage.read(
+      key:
+          'mailbox_registration_${base64Url.encode(utf8.encode(base.toString()))}',
+    );
     await _request(base, deviceId, token, 'POST', '/v1/register', {
       'publicKey': publicKey,
-    });
+    }, registrationKey: registrationKey);
     _base = base;
     _device = deviceId;
     _token = token;
@@ -78,8 +89,9 @@ class OnlineMessagingService {
     String token,
     String method,
     String path,
-    Object? body,
-  ) async {
+    Object? body, {
+    String? registrationKey,
+  }) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     try {
       final request = await client
@@ -88,6 +100,9 @@ class OnlineMessagingService {
       request.followRedirects = false;
       request.headers.set('X-Device-Id', device);
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      if (registrationKey != null && path == '/v1/register') {
+        request.headers.set('X-Registration-Key', registrationKey);
+      }
       if (body != null) {
         request.headers.contentType = ContentType.json;
         request.write(jsonEncode(body));

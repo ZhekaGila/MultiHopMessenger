@@ -30,15 +30,25 @@ class MailboxTest(unittest.TestCase):
         self.thread.join()
         self.temp.cleanup()
 
-    def request(self, who, method, path, body=None, token=None):
+    def request(self, who, method, path, body=None, token=None, registration_key=None):
         req = urllib.request.Request(
             self.base + path, method=method,
             data=None if body is None else json.dumps(body).encode(),
             headers={"X-Device-Id": who, "Authorization": "Bearer " + (token or self.tokens[who]),
-                     "Content-Type": "application/json"},
+                     "Content-Type": "application/json",
+                     **({"X-Registration-Key": registration_key} if registration_key else {})},
         )
         with urllib.request.urlopen(req, timeout=5) as response:
             return json.load(response)
+
+    def test_registration_requires_key_when_configured(self):
+        self.server.registration_key = "test-registration-key"
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request(self.a, "POST", "/v1/register", {"publicKey": self.key})
+        self.assertEqual(error.exception.code, 403)
+        self.request(self.a, "POST", "/v1/register", {"publicKey": self.key},
+                     registration_key="test-registration-key")
+        self.request(self.a, "POST", "/v1/register", {"publicKey": self.key})
 
     def test_store_retry_ack_and_isolation(self):
         for device in (self.a, self.b):

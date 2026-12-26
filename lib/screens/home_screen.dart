@@ -104,22 +104,14 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> showOnlineSettings() async {
-    final result = await showDialog<String>(
+    final result = await showDialog<({String address, String key})>(
       context: context,
-      builder: (ctx) => OnlineTextInputDialog(
-        title: 'Online mailbox',
-        initialText: onlineUrl ?? '',
-        decoration: const InputDecoration(
-          labelText: 'HTTPS server address',
-          hintText: 'https://messenger.example.org',
-        ),
-        actionLabel: 'Connect',
-        allowDisable: true,
-      ),
+      builder: (ctx) =>
+          OnlineMailboxSettingsDialog(initialAddress: onlineUrl ?? ''),
     );
     if (result == null || !mounted) return;
     final prefs = await SharedPreferences.getInstance();
-    if (result.isEmpty) {
+    if (result.address.isEmpty) {
       online.disconnect();
       await prefs.remove(onlineUrlPreference);
       if (mounted) {
@@ -131,7 +123,11 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     try {
-      final url = OnlineMessagingService.validateServer(result).toString();
+      final url = OnlineMessagingService.validateServer(result.address)
+          .toString();
+      if (result.key.isNotEmpty) {
+        await online.saveRegistrationKey(url, result.key);
+      }
       await prefs.setString(onlineUrlPreference, url);
       online.disconnect();
       lastOnlineConnectAttempt = null;

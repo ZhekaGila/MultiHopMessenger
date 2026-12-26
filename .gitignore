@@ -92,3 +92,7 @@ devtools_options.yaml
 *.sqlite3-wal
 *.sqlite3-shm
 __pycache__/
+
+# VPS deployment secrets and environment
+deploy/.env
+deploy/secrets/

@@ -32,6 +32,7 @@ import 'screens/network_logs_screen.dart';
 
 import 'widgets/message_status_indicator.dart';
 import 'widgets/online_text_input_dialog.dart';
+import 'widgets/online_mailbox_settings_dialog.dart';
 import 'widgets/debug_error_report.dart';
 
 part 'screens/home_screen.dart';
