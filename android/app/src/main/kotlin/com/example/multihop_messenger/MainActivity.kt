@@ -25,8 +25,47 @@ import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.IntentFilter
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 
 class MainActivity : FlutterActivity() {
+    private fun notificationsAllowed(): Boolean =
+        (Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
+            getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+
+    private fun showMessageNotification() {
+        if (!notificationsAllowed()) return
+        val manager = getSystemService(NotificationManager::class.java)
+        val channelId = "incoming_messages"
+        if (Build.VERSION.SDK_INT >= 26) {
+            manager.createNotificationChannel(
+                NotificationChannel(channelId, "Incoming messages", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+        }
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, channelId)
+            else Notification.Builder(this)
+        val notification = builder
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle("Mesh Messenger")
+            .setContentText("New message")
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+        try {
+            manager.notify(2101, notification)
+        } catch (_: SecurityException) {
+            // Permission may have been revoked while the app was running.
+        }
+    }
     private val methodChannelName = "multihop/bluetooth"
     private val eventChannelName = "multihop/bluetooth_events"
     private val permissionRequestCode = 1001
@@ -470,6 +509,16 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, methodChannelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "requestMessageNotifications" -> {
+                        if (Build.VERSION.SDK_INT >= 33 && !notificationsAllowed()) {
+                            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1002)
+                        }
+                        result.success(notificationsAllowed())
+                    }
+                    "showMessageNotification" -> {
+                        showMessageNotification()
+                        result.success(null)
+                    }
 
                     "getMeshServiceState" -> result.success(MeshForegroundService.state())
                     "getMeshConnectedPeers" -> result.success(MeshForegroundService.connectedAddresses())

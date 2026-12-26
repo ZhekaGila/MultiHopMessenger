@@ -35,7 +35,7 @@ extension _NewChatDialogBuilder on _HomeScreenState {
                   for (final peer in directPeers)
                     ListTile(
                       leading: const Icon(Icons.bluetooth_connected),
-                      title: Text('Device ${peer.value.substring(0, 8)}'),
+                      title: Text(peerName(peer.value)),
                       subtitle: const Text('Direct connection'),
                       onTap: () {
                         Navigator.pop(dialogContext, peer.value);
@@ -52,7 +52,7 @@ extension _NewChatDialogBuilder on _HomeScreenState {
                   for (final peer in indirectPeers)
                     ListTile(
                       leading: const Icon(Icons.route),
-                      title: Text('Device ${peer.key.substring(0, 8)}'),
+                      title: Text(peerName(peer.key)),
                       subtitle: Text(
                         'Via ${peerIdsByAddress[peer.value.nextHopAddress] ?? peer.value.nextHopAddress} '
                         '(${peer.value.hopCount} hops)',

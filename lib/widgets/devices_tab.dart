@@ -16,9 +16,25 @@ extension _DevicesTabBuilder on _HomeScreenState {
                   style: TextStyle(fontWeight: FontWeight.w600),
                 ),
                 const SizedBox(height: 8),
-                SelectableText(
-                  localDeviceId.isEmpty ? 'Loading…' : localDeviceId,
-                  style: const TextStyle(color: meshTextMuted, fontSize: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: SelectableText(
+                        localDeviceId.isEmpty ? 'Loading…' : localDeviceId,
+                        style: const TextStyle(
+                          color: meshTextMuted,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Copy UUID',
+                      onPressed: localDeviceId.isEmpty
+                          ? null
+                          : () => copyId(localDeviceId),
+                      icon: const Icon(Icons.copy),
+                    ),
+                  ],
                 ),
                 const Divider(height: 16),
                 Row(
@@ -52,6 +68,17 @@ extension _DevicesTabBuilder on _HomeScreenState {
           ),
         ],
         const SizedBox(height: 12),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.notifications_outlined),
+            title: const Text('Message notifications'),
+            subtitle: const Text('Enable Android notifications'),
+            trailing: TextButton(
+              onPressed: enableMessageNotifications,
+              child: const Text('Enable'),
+            ),
+          ),
+        ),
         Card(
           child: ListTile(
             leading: const Icon(Icons.cloud_outlined),
@@ -192,7 +219,7 @@ extension _DevicesTabBuilder on _HomeScreenState {
                     subtitle: Text('RSSI: ${entry.value} dBm'),
                     trailing: Icon(
                       connectedAddresses.contains(entry.key)
-                          ? Icons.check_circle
+                          ? Icons.bluetooth_connected
                           : Icons.bluetooth_searching,
                     ),
                   ),

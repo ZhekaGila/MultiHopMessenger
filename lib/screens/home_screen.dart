@@ -65,6 +65,264 @@ class _HomeScreenState extends State<HomeScreen> {
 
   String localDeviceId = '';
 
+  final Map<String, String> contactNames = {};
+  final Set<String> savedContacts = {};
+  final Set<String> hiddenContacts = {};
+  final Set<String> hiddenMessages = {};
+
+  String peerName(String id) =>
+      contactNames[id] ?? 'Device ${id.length > 8 ? id.substring(0, 8) : id}';
+
+  Future<void> loadContacts() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    Map<String, String> names = {};
+    try {
+      final decoded = jsonDecode(prefs.getString('contact_names') ?? '{}');
+      if (decoded is Map<String, dynamic>) {
+        names = {
+          for (final entry in decoded.entries)
+            if (entry.value is String) entry.key: entry.value as String,
+        };
+      }
+    } on FormatException {
+      // Keep the default names if preferences are malformed.
+    }
+    setState(() {
+      contactNames.addAll(names);
+      savedContacts.addAll(prefs.getStringList('saved_contacts') ?? []);
+      hiddenContacts.addAll(prefs.getStringList('hidden_contacts') ?? []);
+      hiddenMessages.addAll(prefs.getStringList('hidden_messages') ?? []);
+    });
+  }
+
+  Future<void> persistContacts() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('contact_names', jsonEncode(contactNames));
+    await prefs.setStringList('saved_contacts', savedContacts.toList());
+    await prefs.setStringList('hidden_contacts', hiddenContacts.toList());
+    await prefs.setStringList('hidden_messages', hiddenMessages.toList());
+  }
+
+  Future<void> copyId(String id) async {
+    await Clipboard.setData(ClipboardData(text: id));
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('UUID copied')));
+    }
+  }
+
+  static const notificationChannel = MethodChannel('multihop/bluetooth');
+
+  Future<void> enableMessageNotifications() async {
+    try {
+      final allowed = await notificationChannel.invokeMethod<bool>(
+        'requestMessageNotifications',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            allowed == true
+                ? 'Notifications are enabled'
+                : 'Check the system permission prompt or notification settings',
+          ),
+        ),
+      );
+    } on MissingPluginException {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Notifications are unavailable on this platform'),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> notifyForBackgroundMessage() async {
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      return;
+    }
+    try {
+      await notificationChannel.invokeMethod<void>('showMessageNotification');
+    } on MissingPluginException {
+      // Android provides the notification implementation.
+    } on PlatformException catch (error) {
+      debugPrint('Notification unavailable: ${error.code}');
+    }
+  }
+
+  String conversationConnectionLabel(String id) {
+    if (findAddressByDeviceId(id) != null || findNextHopAddress(id) != null) {
+      return 'Bluetooth mode';
+    }
+    return online.isConnected
+        ? 'Server connected · peer status unknown'
+        : 'Offline';
+  }
+
+  Future<void> hideMessageLocally(String id) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete for this device?'),
+        content: const Text(
+          'The message will be hidden from your history on this device.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    setState(() => hiddenMessages.add(id));
+    await persistContacts();
+    await loadConversations();
+  }
+
+  Future<void> expandMessageComposer() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog.fullscreen(
+        child: Scaffold(
+          appBar: AppBar(
+            title: const Text('Message draft'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Done'),
+              ),
+            ],
+          ),
+          body: SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: TextField(
+                controller: messageController,
+                autofocus: true,
+                expands: true,
+                maxLines: null,
+                minLines: null,
+                textAlignVertical: TextAlignVertical.top,
+                decoration: const InputDecoration(
+                  hintText: 'Message',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> manageContact(String id) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(title: Text(peerName(id)), subtitle: Text(id)),
+            ListTile(
+              leading: const Icon(Icons.copy),
+              title: const Text('Copy UUID'),
+              onTap: () => Navigator.pop(ctx, 'copy'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('Rename'),
+              onTap: () => Navigator.pop(ctx, 'rename'),
+            ),
+            ListTile(
+              leading: Icon(
+                savedContacts.contains(id)
+                    ? Icons.bookmark_remove_outlined
+                    : Icons.bookmark_add_outlined,
+              ),
+              title: Text(
+                savedContacts.contains(id) ? 'Unsave contact' : 'Save contact',
+              ),
+              onTap: () => Navigator.pop(ctx, 'save'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline),
+              title: const Text('Remove from chats'),
+              onTap: () => Navigator.pop(ctx, 'delete'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'copy') {
+      await copyId(id);
+      return;
+    }
+    if (action == 'rename') {
+      final name = await showDialog<String>(
+        context: context,
+        builder: (ctx) => OnlineTextInputDialog(
+          title: 'Rename contact',
+          initialText: contactNames[id] ?? '',
+          decoration: const InputDecoration(labelText: 'Name'),
+          actionLabel: 'Save',
+        ),
+      );
+      if (!mounted || name == null) return;
+      setState(() {
+        if (name.isEmpty) {
+          contactNames.remove(id);
+        } else {
+          contactNames[id] = name;
+        }
+        savedContacts.add(id);
+        hiddenContacts.remove(id);
+      });
+    } else if (action == 'save') {
+      setState(() {
+        if (!savedContacts.remove(id)) savedContacts.add(id);
+        hiddenContacts.remove(id);
+      });
+    } else if (action == 'delete') {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Remove from chats?'),
+          content: const Text(
+            'The local chat will be hidden. Message history is retained.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Remove'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+      setState(() {
+        savedContacts.remove(id);
+        contactNames.remove(id);
+        hiddenContacts.add(id);
+      });
+      if (selectedPeerId == id) closeConversation();
+    }
+    await persistContacts();
+  }
+
   final Map<String, String> peerIdsByAddress = {};
 
   final Map<String, String> publicKeysByDeviceId = {};
@@ -309,6 +567,7 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
 
     unawaited(loadForwardingPolicy());
+    unawaited(loadContacts());
     unawaited(loadOnlineSettings());
     eventSubscription = bluetoothService.listenToEvents(
       handleBluetoothEvent,
@@ -1012,6 +1271,11 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return true;
 
       final senderId = savedMessage.senderId;
+
+      if (hiddenContacts.remove(senderId)) {
+        unawaited(persistContacts());
+      }
+      unawaited(notifyForBackgroundMessage());
 
       final isConversationSelected = selectedPeerId == senderId;
 
@@ -2204,15 +2468,26 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     try {
-      final peerIds = await DatabaseHelper.instance.getConversationPeerIds(
-        localDeviceId,
-      );
+      final historyPeerIds = await DatabaseHelper.instance
+          .getConversationPeerIds(localDeviceId);
+      final peerIds = <String>{
+        ...historyPeerIds,
+        ...savedContacts,
+      }.where((id) => !hiddenContacts.contains(id)).toList();
 
       final lastMessages = <String, Message?>{};
 
       for (final peerId in peerIds) {
         lastMessages[peerId] = await DatabaseHelper.instance
             .getLastConversationMessage(localDeviceId, peerId);
+        if (hiddenMessages.contains(lastMessages[peerId]?.id)) {
+          final history = await DatabaseHelper.instance.getConversation(
+            localDeviceId,
+            peerId,
+          );
+          final visible = history.where((m) => !hiddenMessages.contains(m.id));
+          lastMessages[peerId] = visible.isEmpty ? null : visible.last;
+        }
       }
 
       final unreadCounts = await DatabaseHelper.instance.getUnreadCounts(
@@ -2530,6 +2805,10 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> openConversation(String peerId) async {
+    if (hiddenContacts.contains(peerId)) {
+      setState(() => hiddenContacts.remove(peerId));
+      unawaited(persistContacts());
+    }
     messageController.clear();
 
     setState(() {
@@ -2553,8 +2832,11 @@ class _HomeScreenState extends State<HomeScreen> {
           for (final message in conversationMessages) message.id: message,
         };
 
-        conversationMessages = messagesById.values.toList()
-          ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+        conversationMessages =
+            messagesById.values
+                .where((m) => !hiddenMessages.contains(m.id))
+                .toList()
+              ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
 
         loadingMessages = false;
       });
@@ -2646,7 +2928,7 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         if (selectedPeerId == peerId) {
           conversationMessages.add(message);
-          messageController.clear();
+          if (messageController.text.trim() == text) messageController.clear();
         }
 
         status = 'Message saved';

@@ -5,16 +5,14 @@ extension _ConversationTabBuilder on _HomeScreenState {
     final peerId = selectedPeerId;
     if (peerId == null) return buildChatsTab();
 
-    final directConnection = findAddressByDeviceId(peerId) != null;
-    final routeAvailable = findNextHopAddress(peerId) != null;
-    final statusLabel = directConnection
-        ? 'Connected'
-        : routeAvailable
-        ? 'Route available'
-        : 'Offline';
-    final statusColor = directConnection || routeAvailable
-        ? meshBlue
-        : meshTextMuted;
+    final statusLabel = conversationConnectionLabel(peerId);
+    final routeAvailable =
+        findAddressByDeviceId(peerId) != null ||
+        findNextHopAddress(peerId) != null ||
+        online.isConnected;
+    final visibleMessages = conversationMessages
+        .where((message) => !hiddenMessages.contains(message.id))
+        .toList();
 
     if (loadingMessages) {
       return const Center(child: CircularProgressIndicator());
@@ -49,16 +47,24 @@ extension _ConversationTabBuilder on _HomeScreenState {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Device ${peerId.substring(0, 8)}',
+                      peerName(peerId),
                       style: const TextStyle(fontWeight: FontWeight.w600),
                     ),
                     const SizedBox(height: 3),
                     Text(
                       statusLabel,
-                      style: TextStyle(color: statusColor, fontSize: 12),
+                      style: const TextStyle(
+                        color: meshTextMuted,
+                        fontSize: 12,
+                      ),
                     ),
                   ],
                 ),
+              ),
+              IconButton(
+                tooltip: 'Contact options',
+                onPressed: () => manageContact(peerId),
+                icon: const Icon(Icons.more_vert),
               ),
               IconButton(
                 tooltip: 'End-to-end encryption and key verification',
@@ -93,7 +99,7 @@ extension _ConversationTabBuilder on _HomeScreenState {
             ),
           ),
         Expanded(
-          child: conversationMessages.isEmpty
+          child: visibleMessages.isEmpty
               ? const Center(
                   child: Text(
                     'No messages yet',
@@ -103,67 +109,99 @@ extension _ConversationTabBuilder on _HomeScreenState {
               : ListView.builder(
                   controller: scrollController,
                   padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
-                  itemCount: conversationMessages.length,
+                  itemCount: visibleMessages.length,
                   itemBuilder: (context, index) {
-                    final message = conversationMessages[index];
+                    final message = visibleMessages[index];
                     final isMine = message.senderId == localDeviceId;
                     final timestamp = message.createdAt.toLocal();
                     final time =
                         '${timestamp.hour.toString().padLeft(2, '0')}:${timestamp.minute.toString().padLeft(2, '0')}';
 
-                    return Align(
-                      alignment: isMine
-                          ? Alignment.centerRight
-                          : Alignment.centerLeft,
-                      child: Container(
-                        constraints: BoxConstraints(
-                          maxWidth: MediaQuery.sizeOf(context).width * 0.78,
-                        ),
-                        margin: const EdgeInsets.only(bottom: 8),
-                        padding: const EdgeInsets.fromLTRB(13, 10, 13, 7),
-                        decoration: BoxDecoration(
-                          color: isMine ? meshBlue : meshSurface,
-                          borderRadius: BorderRadius.circular(16),
-                          border: isMine
-                              ? null
-                              : Border.all(color: const Color(0xFFE9E5ED)),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: Text(
-                                message.text,
-                                style: TextStyle(
-                                  color: isMine ? Colors.white : meshText,
-                                  height: 1.35,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Row(
+                    return GestureDetector(
+                      onLongPress: () async {
+                        final action = await showModalBottomSheet<String>(
+                          context: context,
+                          builder: (ctx) => SafeArea(
+                            child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Text(
-                                  time,
-                                  style: TextStyle(
-                                    color: isMine
-                                        ? meshBlueSoft
-                                        : meshTextMuted,
-                                    fontSize: 10,
-                                  ),
+                                ListTile(
+                                  leading: const Icon(Icons.copy),
+                                  title: const Text('Copy text'),
+                                  onTap: () => Navigator.pop(ctx, 'copy'),
                                 ),
-                                if (isMine) ...[
-                                  const SizedBox(width: 5),
-                                  MessageStatusIndicator(
-                                    status: message.status,
-                                    baseColor: meshBlueSoft,
-                                  ),
-                                ],
+                                ListTile(
+                                  leading: const Icon(Icons.delete_outline),
+                                  title: const Text('Delete on this device'),
+                                  onTap: () => Navigator.pop(ctx, 'delete'),
+                                ),
                               ],
                             ),
-                          ],
+                          ),
+                        );
+                        if (!context.mounted) return;
+                        if (action == 'copy') {
+                          await Clipboard.setData(
+                            ClipboardData(text: message.text),
+                          );
+                        } else if (action == 'delete') {
+                          await hideMessageLocally(message.id);
+                        }
+                      },
+                      child: Align(
+                        alignment: isMine
+                            ? Alignment.centerRight
+                            : Alignment.centerLeft,
+                        child: Container(
+                          constraints: BoxConstraints(
+                            maxWidth: MediaQuery.sizeOf(context).width * 0.78,
+                          ),
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.fromLTRB(13, 10, 13, 7),
+                          decoration: BoxDecoration(
+                            color: isMine ? meshBlue : meshSurface,
+                            borderRadius: BorderRadius.circular(16),
+                            border: isMine
+                                ? null
+                                : Border.all(color: const Color(0xFFE9E5ED)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  message.text,
+                                  style: TextStyle(
+                                    color: isMine ? Colors.white : meshText,
+                                    height: 1.35,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    time,
+                                    style: TextStyle(
+                                      color: isMine
+                                          ? meshBlueSoft
+                                          : meshTextMuted,
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                                  if (isMine) ...[
+                                    const SizedBox(width: 5),
+                                    MessageStatusIndicator(
+                                      status: message.status,
+                                      baseColor: meshBlueSoft,
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     );
@@ -185,9 +223,10 @@ extension _ConversationTabBuilder on _HomeScreenState {
                 Expanded(
                   child: TextField(
                     controller: messageController,
-                    enabled: !sending,
-                    textInputAction: TextInputAction.send,
-                    onSubmitted: (_) => sendConversationMessage(),
+                    minLines: 1,
+                    maxLines: 8,
+                    keyboardType: TextInputType.multiline,
+                    textInputAction: TextInputAction.newline,
                     decoration: InputDecoration(
                       hintText: routeAvailable
                           ? 'Message'
@@ -203,6 +242,11 @@ extension _ConversationTabBuilder on _HomeScreenState {
                       ),
                     ),
                   ),
+                ),
+                IconButton(
+                  tooltip: 'Expand message',
+                  onPressed: expandMessageComposer,
+                  icon: const Icon(Icons.open_in_full, size: 19),
                 ),
                 IconButton.filled(
                   onPressed: sending ? null : sendConversationMessage,

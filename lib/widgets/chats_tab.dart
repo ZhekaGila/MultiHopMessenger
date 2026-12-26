@@ -45,17 +45,8 @@ extension _ChatsTabBuilder on _HomeScreenState {
       separatorBuilder: (context, index) => const SizedBox(height: 8),
       itemBuilder: (context, index) {
         final peerId = conversationPeerIds[index];
-        final directConnection = findAddressByDeviceId(peerId) != null;
-        final routeAvailable = findNextHopAddress(peerId) != null;
         final unreadCount = unreadMessagesByPeer[peerId] ?? 0;
-        final reachability = directConnection
-            ? 'Connected'
-            : routeAvailable
-            ? 'Route available'
-            : 'Offline';
-        final reachabilityColor = directConnection || routeAvailable
-            ? meshBlue
-            : meshTextMuted;
+        final reachability = conversationConnectionLabel(peerId);
 
         final lastMessage = lastMessagesByPeer[peerId];
         final latestMessage = lastMessage == null
@@ -76,13 +67,14 @@ extension _ChatsTabBuilder on _HomeScreenState {
               vertical: 5,
             ),
             onTap: () => openConversation(peerId),
+            onLongPress: () => manageContact(peerId),
             leading: CircleAvatar(
               backgroundColor: meshBlueSoft,
               foregroundColor: meshBlue,
               child: Text(peerId.substring(0, 1).toUpperCase()),
             ),
             title: Text(
-              'Device ${peerId.substring(0, 8)}',
+              peerName(peerId),
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
             subtitle: Padding(
@@ -105,40 +97,53 @@ extension _ChatsTabBuilder on _HomeScreenState {
                   const SizedBox(height: 5),
                   Text(
                     reachability,
-                    style: TextStyle(color: reachabilityColor, fontSize: 11),
+                    style: const TextStyle(color: meshTextMuted, fontSize: 11),
                   ),
                 ],
               ),
             ),
-            trailing: Column(
+            trailing: Row(
               mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                if (time.isNotEmpty)
-                  Text(
-                    time,
-                    style: const TextStyle(color: meshTextMuted, fontSize: 11),
-                  ),
-                if (unreadCount > 0) ...[
-                  const SizedBox(height: 5),
-                  Container(
-                    width: unreadCount > 99 ? 32 : 24,
-                    height: 24,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: meshBlue,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Text(
-                      unreadCount > 99 ? '99+' : '$unreadCount',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    if (time.isNotEmpty)
+                      Text(
+                        time,
+                        style: const TextStyle(
+                          color: meshTextMuted,
+                          fontSize: 11,
+                        ),
                       ),
-                    ),
-                  ),
-                ],
+                    if (unreadCount > 0) ...[
+                      const SizedBox(height: 5),
+                      Container(
+                        width: unreadCount > 99 ? 32 : 24,
+                        height: 24,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: meshBlue,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          unreadCount > 99 ? '99+' : '$unreadCount',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                IconButton(
+                  tooltip: 'Contact options',
+                  onPressed: () => manageContact(peerId),
+                  icon: const Icon(Icons.more_vert),
+                ),
               ],
             ),
           ),
